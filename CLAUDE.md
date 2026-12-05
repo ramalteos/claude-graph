@@ -29,6 +29,9 @@ submodule). The orchestrator is Python; the engine side is bash in the sandbox r
   owner: an unsigned comment from that login is the owner's. Nothing is ever merged by the
   graph.
   `--no-publish` keeps a task local.
+- **Panel documents follow OKF v0.3**, read and written only through `claude_graph/okf.py` (a
+  port of claude-box's `harness/okf.py`, same test cases): `status` is lifecycle, derived from the
+  board column `x-workflow`; `generated` records who made the content.
 - **Boxes carry the host's enabled plugins** (`CLAUDE_BOX_SEED_PLUGINS=host` in the runner
   env, overridable); plugin OAuth tokens stay on the host.
 - Docs and commands say "sandbox" / "runner"; the engine-side project name stays in code

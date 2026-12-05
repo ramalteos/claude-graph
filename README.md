@@ -162,6 +162,13 @@ started before the pull-request flow existed gets it on resume (`--no-publish` t
 local); `--resume … --publish` turns it on for a task started with `--no-publish`. Either
 way the resumed task goes through the publish step before QA runs again.
 
+## Panel documents
+
+Project, task and objective documents follow [OKF v0.3](https://github.com/open-knowledge-format/open-knowledge-format),
+the same format as claude-box panels. `status` is OKF lifecycle (`draft` | `stable` | `deprecated`),
+derived from the board column `x-workflow`. `generated` records who made a document's content.
+`claude_graph/okf.py` is the one reader and writer.
+
 ## Take the result
 
 The deliverable is the pull request from the pm-named branch, a draft until the reviewer
