@@ -172,3 +172,19 @@ def test_coder_and_reviewer_personas_share_the_risk_scale():
     assert "## Risk" in coder and '"risk": "<low|medium|high>"' in coder
     assert "`risk:<level>`" in coder and "`risk:<level>`" in reviewer
     assert "only to correct the label" in reviewer
+
+
+@pytest.mark.parametrize(
+    ("role", "agent"),
+    [
+        ("pm", "pm"),
+        ("architect", "architect"),
+        ("coder", "dev"),
+        ("qa", "qa"),
+        ("reviewer", "reviewer"),
+    ],
+)
+def test_every_role_signs_what_it_posts_on_github_as_login_dash_agent(role, agent):
+    from claude_graph.review import SIGN
+
+    assert f"— <login>-{agent} {SIGN}" in system_prompt(role)

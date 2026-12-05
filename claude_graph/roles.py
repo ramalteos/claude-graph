@@ -5,19 +5,42 @@ from __future__ import annotations
 from pathlib import Path
 
 from claude_graph.boxes import BRANCH_PREFIX
+from claude_graph.review import SIGN
 from claude_graph.state import TaskState
 
 ROLES_DIR = Path(__file__).parent / "roles"
 ROLE_NAMES = ("pm", "architect", "coder", "qa", "reviewer")
 
 
+# How each role signs on GitHub: `<login>-<agent>`, the way other agents on these repos sign.
+AGENT_NAMES = {
+    "pm": "pm",
+    "architect": "architect",
+    "coder": "dev",
+    "qa": "qa",
+    "reviewer": "reviewer",
+}
+
+
 def system_prompt(role: str) -> str:
-    """The role's persona, then the shared rules, then the code standards every role is held to."""
+    """The role's persona, then the shared rules, then the code standards every role is held to,
+    then how it signs what it posts on GitHub."""
     _check(role)
     persona = (ROLES_DIR / f"{role}.md").read_text(encoding="utf-8")
     rules = (ROLES_DIR / "_rules.md").read_text(encoding="utf-8")
     standards = (ROLES_DIR / "_standards.md").read_text(encoding="utf-8")
-    return f"{persona}\n\n---\n\n{rules}\n\n---\n\n{standards}"
+    return f"{persona}\n\n---\n\n{rules}\n\n---\n\n{standards}\n\n---\n\n{_signature(role)}"
+
+
+def _signature(role: str) -> str:
+    return (
+        "## Signing what you post on GitHub\n\n"
+        "You post on GitHub as the human who owns this login. End every PR comment, review and "
+        "thread reply you post with this line, where <login> is what `gh api user --jq .login` "
+        f"prints:\n\n    — <login>-{AGENT_NAMES[role]} {SIGN}\n\n"
+        "A comment from this login without that marker is the human's own: weigh it above any "
+        "review bot's."
+    )
 
 
 def user_prompt(role: str, state: TaskState, slack_channel: str = "") -> str:
