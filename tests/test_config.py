@@ -42,3 +42,18 @@ def test_slack_channel_comes_from_the_repo_toml(tmp_path):
     (tmp_path / "claude-graph.toml").write_text('[slack]\nchannel = "#pull-request-review"\n')
     assert load_settings(tmp_path).slack_channel == "pull-request-review"
     assert load_settings(tmp_path / "nowhere").slack_channel == ""
+
+
+def test_review_bots_and_asks_come_from_the_repo_toml(tmp_path):
+    from claude_graph.config import Settings, load_settings
+
+    (tmp_path / "claude-graph.toml").write_text(
+        '[review]\nbots = ["alteos-dave-ai", "bad login!", 7, "other-bot"]\nasks = 5\n'
+    )
+    s = load_settings(tmp_path)
+    assert s.review_bots == ("alteos-dave-ai", "other-bot"), "only logins reach a PR comment"
+    assert s.review_asks == 5
+    (tmp_path / "claude-graph.toml").write_text("[review]\nbots = []\nasks = 99\n")
+    s = load_settings(tmp_path)
+    assert s.review_bots == () and s.review_asks == Settings.review_asks
+    assert load_settings(tmp_path / "nowhere").review_bots == ("alteos-dave-ai",)

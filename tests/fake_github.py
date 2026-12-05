@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from claude_graph.github import BotReview, Checks, PublishError, PullRequest
+from claude_graph.review import ReviewScan
 
 
 @dataclass
@@ -23,6 +24,11 @@ class FakeGitHub:
     fail_label: bool = False
     bot: list[BotReview] = field(default_factory=list)  # answers, in order; empty = no bot
     waited_since: list[str] = field(default_factory=list)
+    # review_scan answers, in order; the last one repeats. An ask moves on_ask to the front.
+    scans: list[ReviewScan] = field(default_factory=list)
+    on_ask: list[ReviewScan] = field(default_factory=list)
+    asked: list[tuple[int, str]] = field(default_factory=list)
+    fail_scan: bool = False
 
     def push(self, repo: Path, branch: str) -> None:
         self.calls.append("push")
@@ -71,3 +77,19 @@ class FakeGitHub:
         self.calls.append("wait_bot_review")
         self.waited_since.append(since)
         return self.bot.pop(0)
+
+    def ask_review(self, repo: Path, number: int, bot: str) -> None:
+        self.calls.append("ask_review")
+        self.asked.append((number, bot))
+        if self.on_ask:
+            self.scans[:0] = [self.on_ask.pop(0)]
+
+    def review_scan(self, repo: Path, number: int, bots: tuple[str, ...]) -> ReviewScan:
+        self.calls.append("review_scan")
+        if self.fail_scan:
+            raise PublishError("graphql: HTTP 502")
+        if not self.scans:
+            return ReviewScan(
+                head="h1", state="OPEN", draft=False, reviews=(), limits=(), findings=()
+            )
+        return self.scans.pop(0) if len(self.scans) > 1 else self.scans[0]

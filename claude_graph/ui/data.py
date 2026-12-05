@@ -269,6 +269,7 @@ class Store:
             "pr_number",
             "ci_status",
             "ci_summary",
+            "bot_review",
             "worktree",
             "iteration",
             "max_iterations",

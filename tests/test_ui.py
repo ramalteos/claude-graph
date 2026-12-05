@@ -311,8 +311,8 @@ def test_page_carries_token_and_rejects_bad_ones(ui_actions):
         200,
         {
             "ok": False,
-            "output": "unsupported action 'nonsense'; supported: run, resume, stop-box, "
-            "cancel, remove-worktree, delete-task, purge",
+            "output": "unsupported action 'nonsense'; supported: run, resume, review, "
+            "stop-box, cancel, remove-worktree, delete-task, purge",
         },
     )
 
@@ -377,6 +377,21 @@ def test_resume_and_stop_box_and_cancel(ui_actions):
     assert not post(base, "stop-box", "evil; rm -rf /", ctx.token)[1]["ok"]
     _, out = post(base, "cancel", "t1", ctx.token)
     assert out["ok"] and "claude-box-graph-t1-qa-1" in out["output"], out
+
+
+def test_review_again_needs_a_pull_request_then_resumes_with_review(ui_actions):
+    base, state, tmp, ctx = ui_actions
+    _, out = post(base, "review", "t1", ctx.token)
+    assert not out["ok"] and "no pull request" in out["output"], out
+    task = state / "tasks" / "t1.json"
+    data = json.loads(task.read_text())
+    task.write_text(json.dumps({**data, "pr_number": 9}))
+    _, out = post(base, "review", "t1", ctx.token)
+    assert out["ok"], out
+    wait_for(lambda: (tmp / "runner.argv").exists())
+    argv = (tmp / "runner.argv").read_text().splitlines()
+    assert argv[argv.index("--resume") + 1] == "t1" and "--review" in argv
+    assert not post(base, "review", "../t1", ctx.token)[1]["ok"]
 
 
 def test_delete_refuses_running_then_deletes(ui_actions, alive):

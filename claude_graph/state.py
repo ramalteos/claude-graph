@@ -46,7 +46,10 @@ class TaskState(TypedDict, total=False):
     pr_body: str
     risk: str  # low | medium | high: the coder's call, corrected by the reviewer
     ci_status: str  # pass | fail | none | timeout | error
-    bot_review: str  # what the review bot said after the last approval
+    bot_review: str  # what the review bots said after the last approval
+    reviewed_at: str  # when the approving reviewer started; CodeRabbit is read from here on
+    review_asks: list[dict]  # {"bot", "head", "at"}: every `@<bot> review` the host posted
+    force_review: bool  # --review: ask the bots again about an unchanged head
     ci_summary: str
     spec: str
     acceptance_criteria: list[str]

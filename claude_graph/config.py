@@ -7,6 +7,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from claude_graph.review import LOGIN
+
 DEFAULT_ENGINE = "container"  # Apple `container`; CLAUDE_BOX_ENGINE semantics
 
 DEFAULT_MODELS = {role: "opus" for role in ("pm", "architect", "coder", "qa", "reviewer")}
@@ -18,6 +20,10 @@ class Settings:
     models: dict[str, str] = field(default_factory=dict)
     efforts: dict[str, str] = field(default_factory=dict)
     slack_channel: str = ""  # where the reviewer announces an approved PR; empty = nowhere
+    # Asked with `@<bot> review` after our approval, and asked again until they approve the
+    # head, at most `review_asks` times per head.
+    review_bots: tuple[str, ...] = ("alteos-dave-ai",)
+    review_asks: int = 3
 
     def model(self, role: str) -> str:
         return self.models.get(role, DEFAULT_MODELS[role])
@@ -57,14 +63,27 @@ def find_claude_box() -> Path | None:
 
 def load_settings(repo: Path) -> Settings:
     """`<repo>/claude-graph.toml`, else `~/.config/claude-graph/config.toml`, else defaults.
-    Shape: `[models] coder = "sonnet"`, `[efforts] qa = "low"`, `[slack] channel = "..."`.
+    Shape: `[models] coder = "sonnet"`, `[efforts] qa = "low"`, `[slack] channel = "..."`,
+    `[review] bots = ["alteos-dave-ai"]`, `asks = 3`.
     """
     for path in (repo / "claude-graph.toml", Path.home() / ".config/claude-graph/config.toml"):
         if path.is_file():
             data = tomllib.loads(path.read_text(encoding="utf-8"))
+            review = data.get("review", {})
+            bots = review.get("bots", list(Settings.review_bots))
+            asks = review.get("asks", Settings.review_asks)
             return Settings(
                 models=dict(data.get("models", {})),
                 efforts=dict(data.get("efforts", {})),
                 slack_channel=str(data.get("slack", {}).get("channel", "")).lstrip("#"),
+                # The login goes into a PR comment the host posts: nothing but a login gets there.
+                review_bots=tuple(
+                    b
+                    for b in (bots if isinstance(bots, list) else [])
+                    if isinstance(b, str) and LOGIN.match(b)
+                ),
+                review_asks=asks
+                if isinstance(asks, int) and 1 <= asks <= 10
+                else Settings.review_asks,
             )
     return Settings()

@@ -611,3 +611,36 @@ def test_resume_of_a_done_task_sends_the_coder_to_the_review_comments(env, capsy
     ]
     brief = (tmp / "state" / "logs" / "t1" / "02-coder.prompt.md").read_text()
     assert "Resumed after completion: read every review comment" in brief
+
+
+def test_resume_with_review_asks_the_review_bot_again_about_a_done_task(env, capsys, monkeypatch):
+    tmp, repo = env
+    scan = tmp / "scan.json"
+    approved = {
+        "author": {"__typename": "User", "login": "alteos-dave-ai"},
+        "state": "APPROVED",
+        "body": "Reviewed at h1: 0 bugs; 0 misaligned; 0 smells.",
+        "url": "r",
+        "submittedAt": "2099-01-01T00:00:00Z",
+        "commit": {"oid": "h1"},
+    }
+    pr = {"headRefOid": "h1", "state": "OPEN", "isDraft": False}
+    pr |= {"reviewThreads": {"nodes": []}, "comments": {"nodes": []}}
+    scan.write_text(
+        json.dumps(
+            {"data": {"repository": {"pullRequest": {**pr, "reviews": {"nodes": [approved]}}}}}
+        )
+    )
+    monkeypatch.setenv("FAKE_GH_GRAPHQL", str(scan))
+    assert run_cli("run", repo, "x", "--task-id", "t1", "--engine", "fake", "--runner", FAKE) == 0
+    log = tmp / "ghstate" / "argv.log"
+
+    def asks():
+        return [x for x in log.read_text().splitlines() if x.startswith("pr comment")]
+
+    assert asks() == [], "an approved head is not asked about"
+    assert "task t1: done" in capsys.readouterr().out
+    rc = run_cli("run", repo, "--resume", "t1", "--review", "--engine", "fake", "--runner", FAKE)
+    assert rc == 0 and "task t1: done" in capsys.readouterr().out
+    assert asks() == ["pr comment 7 --body @alteos-dave-ai review"]
+    assert "graph-t1-coder-2" not in _names(tmp), "asking again sends no one back to work"

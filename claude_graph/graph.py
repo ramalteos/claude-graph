@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from claude_graph.boxes import BRANCH_PREFIX, BoxResult, BoxRunner
-from claude_graph.config import Settings
+from claude_graph.config import Settings, state_dir
 from claude_graph.github import RISK_LABELS, GitHub, PublishError
 from claude_graph.reports import (
     ArchitectReport,
@@ -21,6 +22,7 @@ from claude_graph.reports import (
     ReviewReport,
     parse_report,
 )
+from claude_graph.review import REPLY_RULES, Limits, ReviewScan, findings_message, now_iso
 from claude_graph.roles import system_prompt, user_prompt
 from claude_graph.state import StepRecord, TaskState
 
@@ -32,8 +34,18 @@ def build_graph(
     github: GitHub | None = None,
     ci_timeout_s: int = 900,
     bot_timeout_s: int = 900,
+    review_dir: Path | None = None,
+    review_poll_s: float = 30,
 ) -> CompiledStateGraph:
-    nodes = _Nodes(runner, settings or Settings(), github, ci_timeout_s, bot_timeout_s)
+    nodes = _Nodes(
+        runner,
+        settings or Settings(),
+        github,
+        ci_timeout_s,
+        bot_timeout_s,
+        Limits(review_dir or state_dir() / "review-limits"),
+        review_poll_s,
+    )
     g = StateGraph(TaskState)
     g.add_node("pm", nodes.pm)
     g.add_node("architect", nodes.architect)
@@ -52,9 +64,18 @@ def build_graph(
     else:
         g.add_conditional_edges("coder", after_coder, {"qa": "qa", END: END})
     g.add_conditional_edges("qa", after_qa, {"reviewer": "reviewer", "coder": "coder", END: END})
-    g.add_conditional_edges(
-        "reviewer", after_reviewer, {"coder": "coder", "architect": "architect", END: END}
-    )
+    if github is not None:
+        g.add_node("bots", nodes.bots)
+        g.add_conditional_edges(
+            "reviewer",
+            after_reviewer_with_bots,
+            {"coder": "coder", "architect": "architect", "bots": "bots", END: END},
+        )
+        g.add_conditional_edges("bots", after_bots, {"coder": "coder", END: END})
+    else:
+        g.add_conditional_edges(
+            "reviewer", after_reviewer, {"coder": "coder", "architect": "architect", END: END}
+        )
     return g.compile(checkpointer=checkpointer)
 
 
@@ -95,6 +116,16 @@ def after_reviewer(state: TaskState) -> str:
     return "architect" if state["review_verdict"] == "redesign" else "coder"
 
 
+def after_reviewer_with_bots(state: TaskState) -> str:
+    if state["review_verdict"] == "approve" and state.get("pr_number"):
+        return "bots"
+    return after_reviewer(state)
+
+
+def after_bots(state: TaskState) -> str:
+    return "coder" if state["status"] == "running" else END
+
+
 # --- nodes -------------------------------------------------------------------------------
 
 
@@ -128,12 +159,16 @@ class _Nodes:
         github: GitHub | None = None,
         ci_timeout_s: int = 900,
         bot_timeout_s: int = 900,
+        limits: Limits | None = None,
+        review_poll_s: float = 30,
     ) -> None:
         self.runner = runner
         self.settings = settings
         self.github = github
         self.ci_timeout_s = ci_timeout_s
         self.bot_timeout_s = bot_timeout_s
+        self.limits = limits or Limits(state_dir() / "review-limits")
+        self.review_poll_s = review_poll_s
 
     def _run(self, role: str, state: TaskState) -> tuple[BoxResult, int]:
         attempt = _attempts(state, role) + 1
@@ -285,34 +320,159 @@ class _Nodes:
                 + _tail(res.result_text)
             )
         if update["review_verdict"] == "approve":
-            update["status"] = "done"
-            if self.github is not None and state.get("pr_number"):
-                try:
-                    self.github.mark_ready(Path(state["repo"]), state["pr_number"])
-                except PublishError:
-                    pass  # the verdict stands; the PR just stays a draft
-                self._after_approval(state, update, started)
+            update["status"] = "done"  # the bots node, when there is a PR, may still send it back
+            update["reviewed_at"] = started
         if update["review_verdict"] != "approve" and state["iteration"] >= state["max_iterations"]:
             update["status"] = "exhausted"
         return update
 
-    def _after_approval(self, state: TaskState, update: TaskState, started: str) -> None:
-        """The review bot (CodeRabbit) only reviews a PR once it is ready, so its findings land
-        after our approval: wait for them, and send actionable ones back to the coder."""
+    def bots(self, state: TaskState) -> TaskState:
+        """Host side, no box. Our approval is not the last word on a PR: CodeRabbit reviews it
+        once it is ready, alteos-dave-ai when asked with `@alteos-dave-ai review`, people
+        whenever. Their unanswered findings send the task back to the coder; the bots are asked
+        until they approve the head, at most `review_asks` times per head. A bot at its usage
+        limit is not asked before the reset it named: a human approval lets the PR through."""
         assert self.github is not None
         repo, number = Path(state["repo"]), state["pr_number"]
+        update = TaskState(status="done", force_review=False)
         try:
-            if not self.github.bot_present(repo, number):
-                return
-            bot = self.github.wait_bot_review(repo, number, started, self.bot_timeout_s)
+            self.github.mark_ready(repo, number)
+        except PublishError:
+            pass  # the verdict stands; the PR just stays a draft
+        notes: list[str] = []
+        force = bool(state.get("force_review"))
+        # CodeRabbit reviews every push on its own; asking again (--review) waits for no one.
+        if not force:
+            try:
+                if self.github.bot_present(repo, number):
+                    since = state.get("reviewed_at") or now_iso()
+                    bot = self.github.wait_bot_review(repo, number, since, self.bot_timeout_s)
+                    if bot.status == "actionable":
+                        return self._send_back(
+                            state,
+                            update,
+                            f"After approval, {bot.summary}. Read every CodeRabbit comment on "
+                            f"PR #{number}.\n\n{REPLY_RULES}",
+                            bot.summary,
+                        )
+                    notes.append(bot.summary)
+            except PublishError as e:
+                notes.append(f"could not read the review bot: {e}")
+        bots = self.settings.review_bots
+        asks = list(state.get("review_asks") or [])
+        try:
+            scan = self._scan(repo, number)
+            while True:
+                if scan.findings:
+                    return self._send_back(
+                        state,
+                        update,
+                        findings_message(scan.findings, number),
+                        f"{len(scan.findings)} unanswered review comment(s) on PR #{number}",
+                        asks,
+                    )
+                if not bots or (scan.approved(bots) and not force):
+                    who = "a human" if scan.human_approved() else ", ".join(bots)
+                    if bots:
+                        notes.append(f"{who} approved PR #{number} at {scan.head[:8]}")
+                    break
+                limited = [(b, self.limits.until(b)) for b in bots if self.limits.until(b)]
+                if limited:
+                    notes += [
+                        f"{b} is at its usage limit until {reset}: no review from it before "
+                        "then; a human approval of the PR lets it through"
+                        for b, reset in limited
+                    ]
+                    break
+                ask_now, waiting = self._who_to_ask(scan, asks, force)
+                if not ask_now and not waiting:
+                    notes.append(
+                        f"{', '.join(bots)} has not approved PR #{number} at {scan.head[:8]} "
+                        f"after {self.settings.review_asks} asks, and every point raised is "
+                        f"answered; `claude-graph run --resume {state['task_id']} --review` "
+                        "asks once more"
+                    )
+                    break
+                for b in ask_now:
+                    self.github.ask_review(repo, number, b)
+                    asks.append({"bot": b, "head": scan.head, "at": now_iso()})
+                force = False
+                answered = self._wait_answers(repo, number, asks, scan.head)
+                if answered is None:
+                    notes.append(
+                        f"no review from {', '.join(bots)} within {self.bot_timeout_s} s; "
+                        f"resume to check again"
+                    )
+                    break
+                scan = answered
         except PublishError as e:
-            update["bot_review"] = f"could not read the review bot: {e}"
-            return
-        update["bot_review"] = bot.summary
-        if bot.status == "actionable":
-            update["status"] = "running"
-            update["review_verdict"] = "changes"
-            update["review_notes"] = (
-                f"{update['review_notes']}\n\nAfter approval, {bot.summary}. Read every "
-                f"CodeRabbit comment on PR #{number}; fix the valid ones, reply to the rest."
-            ).strip()
+            notes.append(f"could not read the PR's reviews: {e}")
+        update["review_asks"] = asks
+        update["bot_review"] = "\n".join(notes)
+        return update
+
+    def _scan(self, repo: Path, number: int) -> ReviewScan:
+        assert self.github is not None
+        scan = self.github.review_scan(repo, number, self.settings.review_bots)
+        self.limits.record(scan)
+        return scan
+
+    def _who_to_ask(
+        self, scan: ReviewScan, asks: list[dict], force: bool
+    ) -> tuple[list[str], list[str]]:
+        """Bots to ask now, and bots asked about this head that have not answered yet."""
+        ask_now, waiting = [], []
+        for b in self.settings.review_bots:
+            if force:  # asked for again by a person: even an approval is asked about again
+                ask_now.append(b)
+                continue
+            if scan.approved_by(b):
+                continue
+            mine = [a for a in asks if a["bot"] == b and a["head"] == scan.head]
+            last = mine[-1]["at"] if mine else ""
+            if not mine:
+                ask_now.append(b)
+            elif not scan.answered(b, last):
+                waiting.append(b)
+            elif len(mine) < self.settings.review_asks or any(
+                x.bot == b and x.created >= last for x in scan.limits
+            ):
+                ask_now.append(b)  # an ask that met a (now passed) usage limit does not count
+        return ask_now, waiting
+
+    def _wait_answers(
+        self, repo: Path, number: int, asks: list[dict], head: str
+    ) -> ReviewScan | None:
+        """Poll until every bot asked about `head` has answered since its last ask, a finding
+        or a new head turns up, or the wait runs out (None)."""
+        deadline = time.monotonic() + self.bot_timeout_s
+        last = {a["bot"]: a["at"] for a in asks if a["head"] == head}
+        while True:
+            scan = self._scan(repo, number)
+            if (
+                scan.findings
+                or scan.head != head
+                or all(scan.answered(b, at) for b, at in last.items())
+            ):
+                return scan
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(min(self.review_poll_s, max(0.0, deadline - time.monotonic())))
+
+    def _send_back(
+        self,
+        state: TaskState,
+        update: TaskState,
+        message: str,
+        summary: str,
+        asks: list[dict] | None = None,
+    ) -> TaskState:
+        update["status"] = "running"
+        update["review_verdict"] = "changes"
+        update["review_notes"] = f"{state.get('review_notes', '')}\n\n{message}".strip()
+        update["bot_review"] = summary
+        if asks is not None:
+            update["review_asks"] = asks
+        if state["iteration"] >= state["max_iterations"]:
+            update["status"] = "exhausted"
+        return update

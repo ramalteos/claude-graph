@@ -17,7 +17,16 @@ from claude_graph.state import TASK_ID
 from claude_graph.ui.data import Store
 
 BOX_NAME = re.compile(r"^claude-box-graph-[A-Za-z0-9._-]{1,80}\Z")
-SUPPORTED = ("run", "resume", "stop-box", "cancel", "remove-worktree", "delete-task", "purge")
+SUPPORTED = (
+    "run",
+    "resume",
+    "review",
+    "stop-box",
+    "cancel",
+    "remove-worktree",
+    "delete-task",
+    "purge",
+)
 
 
 @dataclass
@@ -81,6 +90,19 @@ class Actions:
                 f"--max-iterations > {cap}"
             )
         return self._spawn(["--resume", task_id], [snap["repo"]], task_id)
+
+    def _review(self, task_id: str) -> dict:
+        """`run --resume <id> --review`: ask the review bots about the PR's head again."""
+        if not TASK_ID.match(task_id):
+            return _no("bad task id")
+        snap = self.store.snapshot(task_id)
+        if not snap:
+            return _no(f"no task {task_id}")
+        if self.store.pid(task_id):
+            return _no(f"task {task_id} is already running")
+        if not snap.get("pr_number"):
+            return _no(f"task {task_id} has no pull request")
+        return self._spawn(["--resume", task_id, "--review"], [snap["repo"]], task_id)
 
     def _spawn(self, options: list[str], positionals: list[str], label: str) -> dict:
         """`claude-graph run <options> -- <positionals>`; `--` protects a leading-dash request."""

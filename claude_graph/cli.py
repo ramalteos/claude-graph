@@ -23,6 +23,7 @@ from claude_graph.boxes import ClaudeBoxRunner
 from claude_graph.config import DEFAULT_ENGINE, find_claude_box, load_settings, state_dir
 from claude_graph.github import GhGitHub
 from claude_graph.graph import build_graph
+from claude_graph.review import REPLY_RULES
 from claude_graph.state import (
     DEFAULT_MAX_ITERATIONS,
     MAX_TASK_ID,
@@ -99,6 +100,12 @@ def parser() -> argparse.ArgumentParser:
         default=900,
         help="seconds to wait for the review bot (CodeRabbit) after an approval",
     )
+    run.add_argument(
+        "--review",
+        action="store_true",
+        help="with --resume: ask the review bots (alteos-dave-ai) about the PR again; "
+        "what they find goes back to the coder",
+    )
     run.set_defaults(func=cmd_run)
 
     status = sub.add_parser("status", help="final/last state of a task")
@@ -165,6 +172,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise CliError(f"runner is not executable: {claude_box}   (chmod +x it)")
     if not args.resume and not request:
         raise CliError("a request is required (or --resume <task-id>)")
+    if args.review and not args.resume:
+        raise CliError("--review goes with --resume <task-id>")
     task_id = args.resume or args.task_id or _slug(request)
     if not TASK_ID.match(task_id):
         raise CliError(f"task id must match {TASK_ID.pattern}: {task_id!r}")
@@ -217,9 +226,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "publish": True,
                     "base_branch": values.get("base_branch") or _current_branch(repo),
                 }
+            if args.review and not (publish and values.get("pr_number")):
+                raise CliError(f"task {task_id} has no pull request for the review bots to read")
             if not snapshot.next:  # failed or exhausted: the graph ended, put it back on
-                _reopen(graph, config, values, args.max_iterations, extra)
-            elif args.max_iterations or turning_on:
+                _reopen(graph, config, values, args.max_iterations, extra, review=args.review)
+            elif args.max_iterations or turning_on or args.review:
+                if args.review:
+                    extra["force_review"] = True
                 coded = any(s["role"] == "coder" for s in values.get("steps", []))
                 at = "coder" if turning_on and coded and "coder" not in snapshot.next else None
                 if args.max_iterations:
@@ -326,13 +339,20 @@ def _reopen(
     values: TaskState,
     new_cap: int | None,
     extra: dict[str, Any] | None = None,
+    review: bool = False,
 ) -> None:
     """Put a finished task back on the graph: failed replays from the node before the failed
     one; exhausted takes a higher cap and re-routes from the exhausting node; done sends the
-    coder back to the pull request's review comments."""
+    coder back to the pull request's review comments, or with `review` asks the review bots
+    again, no box spent unless they find something."""
     steps = values.get("steps", [])
     update: dict[str, Any] = {"status": "running", **(extra or {})}
-    if values["status"] == "done":
+    if values["status"] == "done" and review:
+        update.update(force_review=True, review_verdict="approve")
+        if new_cap:
+            update["max_iterations"] = new_cap
+        as_node = "reviewer"
+    elif values["status"] == "done":
         cap = values["max_iterations"]
         if values.get("iteration", 0) >= cap and (not new_cap or new_cap <= cap):
             raise CliError(f"task used its {cap} coder runs; resume with --max-iterations > {cap}")
@@ -341,7 +361,7 @@ def _reopen(
         update["review_verdict"] = "changes"
         update["review_notes"] = (
             "Resumed after completion: read every review comment on the pull request "
-            "(CodeRabbit and human), fix the valid ones, reply to the rest."
+            f"(CodeRabbit and human).\n\n{REPLY_RULES}"
         )
         as_node = "reviewer"
     elif values["status"] == "exhausted":

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Stand-in `gh`: records argv to $FAKE_GH_STATE/argv.log, keeps one fake PR per branch in
-# $FAKE_GH_STATE/pr-<branch>.json, answers `pr checks --json` from $FAKE_GH_CHECKS (or []).
+# $FAKE_GH_STATE/pr-<branch>.json, answers `pr checks --json` from $FAKE_GH_CHECKS (or []),
+# and the review scan's GraphQL read from the file $FAKE_GH_GRAPHQL (or nothing).
 set -u
 S="${FAKE_GH_STATE:?FAKE_GH_STATE must be set}"; mkdir -p "$S"
 printf '%s\n' "$*" >> "$S/argv.log"
@@ -19,6 +20,9 @@ case "$1 $2" in
                       */reviews)  printf '%s' "${FAKE_GH_REVIEWS:-[]}" ;;
                       */comments) printf '%s' "${FAKE_GH_COMMENTS:-[]}" ;;
                     esac ;;
+  "api user")  printf '%s\n' "${FAKE_GH_LOGIN:-me}" ;;
+  "repo view") printf 'o/r\n' ;;
+  "api graphql") [ -n "${FAKE_GH_GRAPHQL:-}" ] && cat "$FAKE_GH_GRAPHQL" ;;
   "label create") exit 0 ;;
   "pr edit")   exit 0 ;;
   *)           exit 0 ;;

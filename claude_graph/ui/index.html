@@ -290,6 +290,7 @@ function taskCard(t) {
     t.branch ? openBtn("diff", t.task_id, "", "diff") : "",
     t.pid || t.running ? btn("cancel", t.task_id, "cancel", "danger") : "",
     !t.pid && !t.running && t.status !== "done" && t.status !== "starting" ? btn("resume", t.task_id, "resume") : "",
+    !t.pid && !t.running && t.pr_url && t.status !== "starting" ? btn("review", t.task_id, "review again") : "",
     !t.pid && t.worktree_present ? btn("remove-worktree", t.task_id, "drop worktree") : "",
     !t.pid && !t.running ? btn("delete-task", t.task_id, "delete", "danger") : "",
   ].join("");
@@ -352,6 +353,7 @@ async function showTask(task) {
     ${sec("Coder summary", d.coder_summary)}
     ${d.pr_url ? `<h2>Pull request</h2><p><a href="${esc(d.pr_url)}" target="_blank" rel="noopener">${esc(d.pr_url)}</a>${d.ci_status ? " · CI " + esc(d.ci_status) : ""}</p>` : ""}
     ${sec("CI checks", d.ci_summary)}
+    ${sec("Review bots", d.bot_review)}
     ${sec("QA report" + (d.qa_passed == null ? "" : d.qa_passed ? " — passed" : " — FAILED"), d.qa_report)}
     ${sec("Review" + (d.review_verdict ? " — " + d.review_verdict : ""), d.review_notes)}
     <h2>Steps</h2><table><thead><tr><th>#</th><th>role</th><th>box</th><th>exit</th><th>took</th><th>cost</th><th>report</th></tr></thead><tbody>${(d.steps || []).map((s, i) => `<tr class="click" data-open="log" data-task="${esc(task)}" data-name="${String(s.attempt).padStart(2, "0")}-${esc(s.role)}.log"><td>${i + 1}</td><td><span class="badge ${esc(s.role)}">${esc(s.role)}</span></td><td class="mono dim">${esc(s.box || "")}</td><td>${esc(s.exit_code)}</td><td class="mono">${dur(s.duration_s)}</td><td class="mono">${s.cost_usd != null ? "$" + s.cost_usd.toFixed(3) : ""}</td><td>${s.parsed_ok ? "ok" : "none"}</td></tr>`).join("")}</tbody></table>`;

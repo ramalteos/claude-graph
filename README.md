@@ -172,7 +172,28 @@ created in the repo on first use. CodeRabbit reviews a PR only once it is ready,
 the reviewer's approval the host marks the PR ready and waits up to `--bot-timeout`
 seconds (default 900) for CodeRabbit's verdict: actionable comments send the task back
 to the coder, who fixes or answers each one, and the loop runs again; "no actionable
-comments" or no CodeRabbit on the PR ends the task. The coder
+comments" or no CodeRabbit on the PR goes on to the review bots.
+
+**Review bots.** Each bot in `[review] bots` (default `["alteos-dave-ai"]`) is asked with
+a PR comment, `@<bot> review`, and asked again until it approves the head: at most
+`[review] asks` times per head (default 3).
+
+- **Findings go back to the coder.** These are unanswered threads, a `CHANGES_REQUESTED`
+  review, or an alteos-dave-ai review body with bugs or misaligned points. The coder fixes
+  a valid point, replies `Fixed in <sha>: …` and resolves the thread. A point it declines
+  gets the evidence in a reply, and the coder resolves that thread too. Only a question for
+  the repository owner stays open, and nothing waits on it.
+- **Signed replies.** The agents and you post as the same GitHub login. Every agent reply
+  ends with `— claude-graph agent <!-- claude-graph:agent -->`. A comment from that login
+  without the marker counts as yours and reopens the thread. A bot's follow-up to an agent's
+  reply does not, for example CodeRabbit's "Understood, I'll leave this for human review".
+- **Usage limits.** A bot that hits its usage limit is not asked again until the reset it
+  names (five hours when it names none). Until then a human approval of the PR lets the
+  task through.
+- **Asking again.** `claude-graph run --resume <id> --review`, or the dashboard's
+  **review again**, asks once more.
+
+The coder
 reads every review comment on it (CodeRabbit or human) before each run and fixes what is
 valid; a change too large for one review becomes a stack of PRs via `gh stack`. Merge it
 on GitHub, or close it; the graph never merges. With `--no-publish` the deliverable is the

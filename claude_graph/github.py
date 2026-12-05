@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 
+from claude_graph.review import QUERY, ReviewScan, parse_scan
+
 CiStatus = Literal["pass", "fail", "none", "timeout"]
 # risk:<level> labels, created in a repo on first use. Colours as in the Alteos monorepo.
 RISK_LABELS = {
@@ -65,6 +67,10 @@ class GitHub(Protocol):
     def bot_present(self, repo: Path, number: int) -> bool: ...
 
     def wait_bot_review(self, repo: Path, number: int, since: str, timeout_s: int) -> BotReview: ...
+
+    def ask_review(self, repo: Path, number: int, bot: str) -> None: ...
+
+    def review_scan(self, repo: Path, number: int, bots: tuple[str, ...]) -> ReviewScan: ...
 
 
 @dataclass(frozen=True)
@@ -238,6 +244,45 @@ class GhGitHub:
                 for i in items
             ]
         return out
+
+    def ask_review(self, repo: Path, number: int, bot: str) -> None:
+        """`@<bot> review` as a PR comment: how alteos-dave-ai is asked for a review."""
+        _run(
+            [self.gh, "pr", "comment", str(number), "--body", f"@{bot} review"],
+            cwd=repo,
+            timeout=60,
+        )
+
+    def review_scan(self, repo: Path, number: int, bots: tuple[str, ...]) -> ReviewScan:
+        """Threads, reviews of the head and bot replies, as one GraphQL read."""
+        me = _run([self.gh, "api", "user", "--jq", ".login"], cwd=repo, timeout=60).strip()
+        full = _run(
+            [self.gh, "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            cwd=repo,
+            timeout=60,
+        ).strip()
+        owner, _, name = full.partition("/")
+        raw = _run(
+            [
+                self.gh,
+                "api",
+                "graphql",
+                "-f",
+                f"query={QUERY}",
+                "-f",
+                f"owner={owner}",
+                "-f",
+                f"name={name}",
+                "-F",
+                f"number={number}",
+            ],
+            cwd=repo,
+            timeout=120,
+        )
+        try:
+            return parse_scan(json.loads(raw), me, bots)
+        except (ValueError, KeyError, TypeError) as e:
+            raise PublishError(f"review scan of #{number}: {e}") from None
 
     def mark_ready(self, repo: Path, number: int) -> None:
         subprocess.run(
