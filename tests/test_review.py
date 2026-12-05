@@ -29,7 +29,7 @@ def thread(tid, first="coderabbitai", replies=(), resolved=False, outdated=False
         who, _, said = spec.partition("=")
         signed = who.endswith("+")
         who = who.rstrip("+")
-        body = (said or text) + ("\n\n— claude-graph agent " + SIGN if signed else "")
+        body = (said or text) + ("\n\n— me-dev " + SIGN if signed else "")
         kind = "Bot" if who == "coderabbitai" else "User"
         return {
             "author": {"login": who, "__typename": kind},

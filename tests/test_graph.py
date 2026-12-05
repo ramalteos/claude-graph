@@ -601,6 +601,7 @@ def test_coderabbit_findings_after_approval_send_the_task_back_to_the_coder():
     assert "After approval, CodeRabbit posted 2 actionable" in prompt_for(runner, "coder", 1)
     assert REPLY_RULES in prompt_for(runner, "coder", 1)
     assert SIGN in REPLY_RULES and "resolve" in REPLY_RULES
+    assert f"<login>-dev {SIGN}" in REPLY_RULES, "the coder signs as <login>-dev"
 
 
 def test_no_bot_or_no_bot_review_in_time_finishes_the_task():

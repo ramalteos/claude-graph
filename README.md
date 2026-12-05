@@ -184,7 +184,7 @@ a PR comment, `@<bot> review`, and asked again until it approves the head: at mo
   gets the evidence in a reply, and the coder resolves that thread too. Only a question for
   the repository owner stays open, and nothing waits on it.
 - **Signed replies.** The agents and you post as the same GitHub login. Every agent reply
-  ends with `— claude-graph agent <!-- claude-graph:agent -->`. A comment from that login
+  ends with `— <login>-dev <!-- claude-graph:agent -->`, for example `— ramalteos-dev`. A comment from that login
   without the marker counts as yours and reopens the thread. A bot's follow-up to an agent's
   reply does not, for example CodeRabbit's "Understood, I'll leave this for human review".
 - **Usage limits.** A bot that hits its usage limit is not asked again until the reset it
