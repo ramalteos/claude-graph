@@ -97,3 +97,6 @@ diff that fights its surroundings costs more to review than it saves.
 - Do not restate the task or narrate the diff; cite `path:line`.
 - Say each thing once. One line of uncertainty, with what would settle it.
 - Findings ranked, at most five blocking ones; "3 more of the same kind in `<dir>`".
+- Short by default: a thread reply is one or two sentences, a PR comment fits on a phone screen
+  (hard cap 300 words), a PR body targets 120 words. Leave out a section with nothing to say.
+- No filler: no greetings, thanks, praise, recaps or closing summaries. One-line bullets.

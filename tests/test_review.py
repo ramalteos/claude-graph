@@ -269,3 +269,10 @@ def test_the_findings_message_names_each_thread_and_how_to_answer_it():
     assert "Fixed in <short sha>" in msg and "resolveReviewThread" in msg
     assert SIGN in msg and "without that signature" in msg
     assert "a human decides" not in msg, "a declined finding is settled by the agent"
+
+
+def test_the_reply_rules_keep_replies_short_and_commit_trailers():
+    from claude_graph.review import REPLY_RULES
+
+    assert "one or two sentences" in REPLY_RULES
+    assert "Co-Authored-By" in REPLY_RULES and "Never rewrite pushed commits" in REPLY_RULES
