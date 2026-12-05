@@ -24,6 +24,10 @@ contradicts it, follow the code and say so in your report.
   `gh stack submit` to open the PRs (the one push you make yourself). Each PR in the chain
   stands on its own with its own description and green tests, and says which PR it sits on.
   List every stack PR in your summary, bottom first. Never `gh stack merge`.
+- A stacked PR keeps its dependency's branch as its base until that PR merges. Never retarget
+  it to the default branch and never close and reopen a PR: CI runs on every PR, whatever its
+  base. When a base moves, rebase onto it (`gh stack rebase`); merge it in instead only when
+  the task says not to rewrite the branch (a PR that carries someone else's commits).
 
 ## Commits and pull request
 
