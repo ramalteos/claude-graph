@@ -26,13 +26,14 @@ from claude_graph.project.plan import (
     same_repo_base,
     topo_order,
 )
-from claude_graph.project.planner import list_repos, plan_project
+from claude_graph.project.planner import FoldError, fold_project, list_repos, plan_project
 from claude_graph.project.record import (
     FINISHED,
     SATISFIED,
     Objective,
     ProjectRecord,
     TaskRecord,
+    has_answers,
     load_record,
     pid_path,
     project_lock,
@@ -155,6 +156,11 @@ def _pick(record: ProjectRecord, tried: set[str], reopen_exhausted: bool) -> Tas
         if _runnable(record, task, tried, reopen_exhausted):
             return task
     return None
+
+
+def _answers_to_fold(record: ProjectRecord) -> bool:
+    """A cancelled task may keep its questions; they are never folded."""
+    return any(has_answers(t) for t in record.tasks if t.status != "cancelled")
 
 
 def _waits_promotion(record: ProjectRecord, task: TaskRecord) -> bool:
@@ -285,11 +291,20 @@ class Driver:
                 self.say(f"could not check merged pull requests: {e}")
             tried: set[str] = set()
             while True:
+                try:
+                    self.fold_if_answered(slug)
+                except FoldError as e:
+                    self.say(
+                        f"fold failed: {e}; the answers are kept — "
+                        f"claude-graph do --resume --project {slug} folds again"
+                    )
+                    return EXIT_BLOCKED
                 self._promote(slug)
                 task = _pick(self._load(slug), tried, max_iterations is not None)
                 if task is None:
-                    release_pid(pid_file)
-                    break
+                    if self.finish_or_continue(slug, tried, max_iterations):
+                        break
+                    continue
                 self._run_task(slug, task.id, max_iterations)
                 tried.add(task.id)
             record = self._load(slug)
@@ -297,6 +312,43 @@ class Driver:
             return _exit_code(record)
         finally:
             release_pid(pid_file)
+
+    def fold_if_answered(self, slug: str) -> bool:
+        """Fold the saved answers back into the plan. The fold box runs outside the lock, so an
+        answer can land meanwhile: then the outcome is dropped and the next pass folds again."""
+        record = self._load(slug)
+        if not _answers_to_fold(record):
+            return False
+        outcome = fold_project(
+            self.planner_runner,
+            self.settings_for(self.repos_root),
+            record=record,
+            repos=list_repos(self.repos_root),
+            root=self.repos_root,
+        )
+
+        def change(rec: ProjectRecord) -> None:
+            rec.fold_runs += outcome.boxes
+            if [t.open_questions for t in rec.tasks] == outcome.seen:
+                rec.tasks = outcome.tasks
+
+        update_project(self.state, slug, change)
+        for line in outcome.lines:
+            self.say(line)
+        return True
+
+    def finish_or_continue(
+        self, slug: str, tried: set[str], max_iterations: int | None = None
+    ) -> bool:
+        """With nothing left to pick: True once our pid file is gone, False when an answer or a
+        runnable task arrived. Deciding and unlinking share the lock, and the UI saves an answer
+        before it looks for a driver, so the answer is folded by us or by a driver it starts."""
+        with project_lock(self.state, slug):
+            record = self._load(slug)
+            if _answers_to_fold(record) or _pick(record, tried, max_iterations is not None):
+                return False
+            release_pid(pid_path(self.state, slug))
+            return True
 
     def check_merged(self, slug: str) -> None:
         """An in-review task whose PR merged is done; with every task done or cancelled, so is

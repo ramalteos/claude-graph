@@ -1,5 +1,8 @@
+import fcntl
+import os
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -19,9 +22,15 @@ from claude_graph.project.driver import (
     blocked_reason,
     graph_id,
 )
-from claude_graph.project.panel import promote_task, task_doc_path
+from claude_graph.project.panel import answer_question, promote_task, task_doc_path
 from claude_graph.project.planner import PlanError
-from claude_graph.project.record import load_record, pid_path, projects_dir
+from claude_graph.project.record import (
+    load_record,
+    pid_path,
+    project_lock,
+    projects_dir,
+    save_record,
+)
 from claude_graph.state import MAX_TASK_ID, TASK_ID
 from fake_runner import APPROVE, CODED, PLAN, QA_PASS, FakeRunner, report, result
 
@@ -48,6 +57,15 @@ def task(id, repo="api", deps=(), q=()):
         "depends_on": list(deps),
         "open_questions": list(q),
     }
+
+
+def entry(id, repo="api", deps=(), q=(), **kw):
+    """A fold report's new state of a task: as `task` planned it, plus `kw`."""
+    return {**task(id, repo, deps, q), **kw}
+
+
+def folded(*entries):
+    return result(report({"tasks": list(entries)}))
 
 
 def planned(*tasks, slug="health"):
@@ -133,6 +151,54 @@ def world(tmp_path, monkeypatch):
     return World(
         root=root, panel=tmp_path / "panel", state=tmp_path / "state", limits=tmp_path / "limits"
     )
+
+
+def lock_free(state, slug):
+    """Whether nobody holds the project lock. A hook that answered while the driver held it
+    would block forever (the lock is not reentrant), so hooks assert this first."""
+    with (projects_dir(state) / f"{slug}.lock").open("w", encoding="utf-8") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return True
+
+
+def in_thread(fn):
+    """Start `fn` on a daemon thread; `joined` fails the test where a deadlock would hang it."""
+    out: list = []
+
+    def call():
+        try:
+            out.append((fn(), None))
+        except Exception as e:
+            out.append((None, e))
+
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    return thread, out
+
+
+def joined(thread, out):
+    thread.join(10)
+    assert not thread.is_alive(), "deadlocked"
+    [(value, error)] = out
+    if error is not None:
+        raise error
+    return value
+
+
+def bounded(d, monkeypatch, passes=20):
+    """Fail, rather than hang, a run loop that never ends: every pass promotes once."""
+    real, count = d._promote, []
+
+    def counted(slug):
+        count.append(slug)
+        assert len(count) <= passes, "the run loop does not end"
+        return real(slug)
+
+    monkeypatch.setattr(d, "_promote", counted)
 
 
 class InterruptAt(FakeRunner):
@@ -432,3 +498,172 @@ def test_blocked_reason_is_one_short_line():
     assert len(reason) <= 200 and "\n" not in reason
     assert reason.startswith("used its 3 coder runs; last coder: nnn")
     assert reason.endswith("resume with --max-iterations > 3")
+
+
+# --- answers mid-run, the fold, and the finish -------------------------------------------
+
+
+class AnsweringRunner(FakeRunner):
+    """Saves `answer` (answer_question's arguments) from the "UI" while t1's coder box runs."""
+
+    answer: tuple = ()
+
+    def run(self, **kw):
+        if kw["role"] == "coder" and kw["task_id"].endswith("-t1"):
+            state, slug = self.answer[:2]
+            assert lock_free(state, slug)
+            answer_question(*self.answer)
+        return super().run(**kw)
+
+
+def test_an_answer_saved_mid_run_is_folded_at_the_next_task_boundary(world, monkeypatch):
+    d, rec, runner, _ = world.make(
+        task("t1"),
+        task("t2", "infra", q=["Q1: which queue?"]),
+        task_scripts=scripts(happy("one"), happy("two")),
+        runner_cls=AnsweringRunner,
+    )
+    slug = rec.slug
+    runner.answer = (world.state, slug, "t2", 1, "Q1: which queue?", "dlq-main")
+    d.planner_runner = planner_runner = FakeRunner({"fold": [folded(entry("t2", "infra"))]})
+    bounded(d, monkeypatch)
+    code = d.run(slug)
+    after = world.load(slug)
+    assert code == EXIT_DONE and after.task("t2").status == "in-review"
+    assert "answered: Q1: which queue? --- dlq-main" in after.task("t2").notes  # survived t1
+    assert after.task("t2").open_questions == [] and after.fold_runs == 1
+    assert [c["role"] for c in planner_runner.calls] == ["fold"]
+    assert not pid_path(world.state, slug).exists()
+
+
+def test_a_fold_failure_stops_the_run_and_keeps_the_answers(world, monkeypatch):
+    d, rec, runner, _ = world.make(
+        task("t1"),
+        task("t2", "infra", q=["Q1: which queue?"]),
+        task_scripts=scripts(happy("one"), happy("two")),
+        runner_cls=AnsweringRunner,
+    )
+    slug = rec.slug
+    runner.answer = (world.state, slug, "t2", 1, "Q1: which queue?", "dlq-main")
+    bad = folded(entry("t2", "nope"))
+    d.planner_runner = FakeRunner({"fold": [bad, bad]})
+    bounded(d, monkeypatch)
+    assert d.run(slug) == EXIT_BLOCKED
+    t2 = world.load(slug).task("t2")
+    assert t2.status == "draft" and t2.open_questions[0].endswith("--- dlq-main")
+    assert not [c for c in runner.calls if c["task_id"].endswith("-t2")]
+    assert world.said[-1].startswith("fold failed: ") and "unknown repo 'nope'" in world.said[-1]
+    assert world.said[-1].endswith(
+        f"; the answers are kept — claude-graph do --resume --project {slug} folds again"
+    )
+    assert not pid_path(world.state, slug).exists()
+
+
+def test_an_answer_reaching_a_built_task_only_adds_a_note(world, monkeypatch):
+    d, rec, _, _ = world.make(
+        task("t1"),
+        task("t3", "infra", q=["Q1: log every probe?"]),
+        task_scripts=scripts(happy("one"), happy("three")),
+    )
+    assert d.run(rec.slug) == EXIT_ANSWERS
+    built = world.load(rec.slug).task("t1")
+    answer_question(world.state, rec.slug, "t3", 1, "Q1: log every probe?", "yes")
+    report_ = folded(entry("t1", context="log every probe"), entry("t3", "infra"))
+    d.planner_runner = FakeRunner({"fold": [report_]})
+    bounded(d, monkeypatch)
+    assert d.run(rec.slug) == EXIT_DONE
+    t1 = world.load(rec.slug).task("t1")
+    assert (t1.status, t1.context, t1.pr_url) == ("in-review", built.context, built.pr_url)
+    assert [n for n in t1.notes if n.startswith("after build:")] == [
+        "after build: the plan changed: context"
+    ]
+    assert "an answer changed t1 after it was built — check its PR" in world.said
+
+
+def test_finish_keeps_going_when_an_answer_arrived(world):
+    d, rec, _, _ = world.make(task("t1", q=["Q1: which queue?"]))
+    pid_file = pid_path(world.state, rec.slug)
+    pid_file.write_text(str(os.getpid()))
+    with project_lock(world.state, rec.slug):  # the UI saving an answer as the driver finishes
+        finisher, out = in_thread(lambda: d.finish_or_continue(rec.slug, set()))
+        finisher.join(0.2)
+        assert finisher.is_alive()  # it decides only under the lock
+        answered = world.load(rec.slug)
+        answered.task("t1").open_questions = ["Q1: which queue? --- dlq-main"]
+        save_record(world.state, answered)
+    assert joined(finisher, out) is False and pid_file.exists()
+    d.planner_runner = FakeRunner({"fold": [folded(entry("t1"))]})
+    assert d.fold_if_answered(rec.slug) is True
+    assert world.load(rec.slug).task("t1").open_questions == []
+    assert joined(*in_thread(lambda: d.finish_or_continue(rec.slug, set()))) is True
+    assert not pid_file.exists()
+
+
+def test_finish_leaves_another_drivers_pid_file(world):
+    d, rec, _, _ = world.make(task("t1", q=["Q1: which queue?"]))
+    pid_file = pid_path(world.state, rec.slug)
+    pid_file.write_text("1")
+    assert joined(*in_thread(lambda: d.finish_or_continue(rec.slug, set()))) is True
+    assert pid_file.read_text() == "1"
+
+
+def test_a_task_that_failed_in_this_run_does_not_hold_the_finish(world, monkeypatch):
+    d, rec, runner, _ = world.make(task("t1"), task_scripts={"pm": [PM_FAIL]})
+    bounded(d, monkeypatch)
+    assert d.run(rec.slug) == EXIT_BLOCKED
+    assert runner.roles() == ["pm"]
+    pid_file = pid_path(world.state, rec.slug)
+    pid_file.write_text(str(os.getpid()))
+    assert joined(*in_thread(lambda: d.finish_or_continue(rec.slug, set()))) is False  # a retry
+    assert pid_file.exists()
+    assert joined(*in_thread(lambda: d.finish_or_continue(rec.slug, {"t1"}))) is True
+    assert not pid_file.exists()
+
+
+def test_an_answer_during_a_fold_is_folded_again(world, monkeypatch):
+    d, rec, _, _ = world.make(
+        task("t1", q=["Q1: which queue?"]),
+        task("t2", "infra", q=["Q1: which region?"]),
+        task_scripts=scripts(happy("one"), happy("two")),
+    )
+    slug = rec.slug
+    answer_question(world.state, slug, "t1", 1, "Q1: which queue?", "dlq-main")
+
+    class AnswerDuringFold(FakeRunner):
+        def run(self, **kw):
+            if kw["role"] == "fold" and not self.calls:
+                assert lock_free(world.state, slug)
+                answer_question(world.state, slug, "t2", 1, "Q1: which region?", "eu-central-1")
+            return super().run(**kw)
+
+    first = folded(entry("t1"), entry("t2", "infra", q=["Q1: which region?"]))
+    second = folded(entry("t1"), entry("t2", "infra"))
+    d.planner_runner = planner_runner = AnswerDuringFold({"fold": [first, second]})
+    bounded(d, monkeypatch)
+    assert d.run(slug) == EXIT_DONE
+    assert [(c["role"], c["attempt"]) for c in planner_runner.calls] == [("fold", 1), ("fold", 2)]
+    after = world.load(slug)
+    assert after.fold_runs == 2
+    assert "answered: Q1: which queue? --- dlq-main" in after.task("t1").notes
+    assert "answered: Q1: which region? --- eu-central-1" in after.task("t2").notes
+    assert {t.status for t in after.tasks} == {"in-review"}
+
+
+def test_a_cancelled_tasks_questions_never_hold_the_run(world, monkeypatch, capsys):
+    d, rec, _, _ = world.make(task("t1"), task("t2", "infra"), task_scripts=happy("two"))
+    cancelled = world.load(rec.slug)
+    t1 = cancelled.task("t1")
+    t1.status, t1.result = "cancelled", "the user declined it"
+    t1.open_questions = ["Q1: which queue? --- dlq-main", "Q2: which region?"]
+    save_record(world.state, cancelled)
+    d.planner_runner = FakeRunner({})  # a fold box would fail: none is scripted
+    pid_file = pid_path(world.state, rec.slug)
+    pid_file.write_text(str(os.getpid()))
+    assert d.fold_if_answered(rec.slug) is False
+    assert joined(*in_thread(lambda: d.finish_or_continue(rec.slug, set()))) is True
+    assert not pid_file.exists()
+    bounded(d, monkeypatch)
+    assert d.run(rec.slug) == EXIT_DONE
+    assert world.load(rec.slug).task("t2").status == "in-review"
+    out = capsys.readouterr().out
+    assert "t1 cancelled" in out and "Q2: which region?" not in out
