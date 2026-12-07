@@ -125,8 +125,9 @@ def _waiting_on(record: ProjectRecord, task: TaskRecord) -> list[str]:
 
 
 def _promotable(record: ProjectRecord, task: TaskRecord) -> bool:
-    """A draft with a repo, no open question of its own and none up its dependency chain."""
-    if task.status != "draft" or not task.target_repo or unanswered(task):
+    """A draft with a repo, no open question of its own and none up its dependency chain, and
+    no answer of its own the fold has not taken yet."""
+    if task.status != "draft" or not task.target_repo or unanswered(task) or has_answers(task):
         return False
     return not any(
         unanswered(record.task(a))
@@ -139,8 +140,9 @@ def _runnable(
     record: ProjectRecord, task: TaskRecord, tried: set[str], reopen_exhausted: bool
 ) -> bool:
     """Whether this run should build (or continue, or retry) the task now. A task that already
-    ran in this run is not runnable again: a failure would otherwise loop forever."""
-    if task.id in tried:
+    ran in this run is not runnable again: a failure would otherwise loop forever. A task with
+    an answer the fold has not taken yet waits for that fold."""
+    if task.id in tried or has_answers(task):
         return False
     retry = task.status == "blocked" and (
         task.graph_status == "failed" or (task.graph_status == "exhausted" and reopen_exhausted)
@@ -292,7 +294,8 @@ class Driver:
             tried: set[str] = set()
             while True:
                 try:
-                    self.fold_if_answered(slug)
+                    if self.fold_if_answered(slug):
+                        continue  # every answer is folded before anything is promoted or started
                 except FoldError as e:
                     self.say(
                         f"fold failed: {e}; the answers are kept — "
@@ -315,10 +318,12 @@ class Driver:
 
     def fold_if_answered(self, slug: str) -> bool:
         """Fold the saved answers back into the plan. The fold box runs outside the lock, so an
-        answer can land meanwhile: then the outcome is dropped and the next pass folds again."""
+        answer or a promotion can land meanwhile: then the outcome is dropped and the next pass
+        folds again."""
         record = self._load(slug)
         if not _answers_to_fold(record):
             return False
+        statuses = [t.status for t in record.tasks]
         outcome = fold_project(
             self.planner_runner,
             self.settings_for(self.repos_root),
@@ -329,7 +334,8 @@ class Driver:
 
         def change(rec: ProjectRecord) -> None:
             rec.fold_runs += outcome.boxes
-            if [t.open_questions for t in rec.tasks] == outcome.seen:
+            unchanged = [t.status for t in rec.tasks] == statuses
+            if unchanged and [t.open_questions for t in rec.tasks] == outcome.seen:
                 rec.tasks = outcome.tasks
 
         update_project(self.state, slug, change)

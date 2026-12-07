@@ -621,32 +621,115 @@ def test_a_task_that_failed_in_this_run_does_not_hold_the_finish(world, monkeypa
 
 
 def test_an_answer_during_a_fold_is_folded_again(world, monkeypatch):
+    # t1 has no question of its own: only the fold, from t2's and t3's answers, rewrites it
     d, rec, _, _ = world.make(
-        task("t1", q=["Q1: which queue?"]),
-        task("t2", "infra", q=["Q1: which region?"]),
-        task_scripts=scripts(happy("one"), happy("two")),
+        task("t1"),
+        task("t2", "infra", q=["Q1: which queue?"]),
+        task("t3", "infra", q=["Q1: which region?"]),
+        task_scripts=scripts(happy("one"), happy("two"), happy("three")),
     )
     slug = rec.slug
-    answer_question(world.state, slug, "t1", 1, "Q1: which queue?", "dlq-main")
+    answer_question(world.state, slug, "t2", 1, "Q1: which queue?", "dlq-main")
 
     class AnswerDuringFold(FakeRunner):
+        t1_at_refold = ""
+
         def run(self, **kw):
             if kw["role"] == "fold" and not self.calls:
                 assert lock_free(world.state, slug)
-                answer_question(world.state, slug, "t2", 1, "Q1: which region?", "eu-central-1")
+                answer_question(world.state, slug, "t3", 1, "Q1: which region?", "eu-central-1")
+            elif kw["role"] == "fold":
+                self.t1_at_refold = world.load(slug).task("t1").status
             return super().run(**kw)
 
-    first = folded(entry("t1"), entry("t2", "infra", q=["Q1: which region?"]))
-    second = folded(entry("t1"), entry("t2", "infra"))
+    first = folded(entry("t2", "infra"), entry("t3", "infra", q=["Q1: which region?"]))
+    rewrite = entry("t1", context="send failures to dlq-main in eu-central-1")
+    second = folded(rewrite, entry("t2", "infra"), entry("t3", "infra"))
     d.planner_runner = planner_runner = AnswerDuringFold({"fold": [first, second]})
     bounded(d, monkeypatch)
     assert d.run(slug) == EXIT_DONE
     assert [(c["role"], c["attempt"]) for c in planner_runner.calls] == [("fold", 1), ("fold", 2)]
+    assert planner_runner.t1_at_refold == "draft"  # nothing was built after the dropped fold
     after = world.load(slug)
     assert after.fold_runs == 2
-    assert "answered: Q1: which queue? --- dlq-main" in after.task("t1").notes
-    assert "answered: Q1: which region? --- eu-central-1" in after.task("t2").notes
+    t1 = after.task("t1")
+    assert t1.context == "send failures to dlq-main in eu-central-1"
+    assert not [n for n in t1.notes if n.startswith("after build:")]
+    assert "answered: Q1: which queue? --- dlq-main" in after.task("t2").notes
+    assert "answered: Q1: which region? --- eu-central-1" in after.task("t3").notes
     assert {t.status for t in after.tasks} == {"in-review"}
+
+
+def answer_after_the_fold_check(world, d, monkeypatch, promote=False):
+    """The UI saves t1's answer (and promotes t1) once, just after a pass's fold check."""
+    real, saved = d.fold_if_answered, []
+
+    def fold_then_answer(slug):
+        folding = real(slug)
+        if not saved:
+            saved.append(answer_question(world.state, slug, "t1", 1, "Q1: which queue?", "dlq"))
+            if promote:
+                promote_task(world.state, slug, "t1")
+        return folding
+
+    monkeypatch.setattr(d, "fold_if_answered", fold_then_answer)
+
+
+@pytest.mark.parametrize("gated", [False, True])
+def test_an_answer_saved_after_the_fold_check_is_folded_before_its_task_starts(
+    world, monkeypatch, gated
+):
+    d, rec, runner, _ = world.make(
+        task("t1", q=["Q1: which queue?"]), task_scripts=happy("one"), gated=gated
+    )
+    answer_after_the_fold_check(world, d, monkeypatch, promote=gated)
+    d.planner_runner = FakeRunner({"fold": [folded(entry("t1", context="send to dlq"))]})
+    bounded(d, monkeypatch)
+    assert d.run(rec.slug) == EXIT_DONE
+    t1 = world.load(rec.slug).task("t1")
+    assert (t1.status, t1.context) == ("in-review", "send to dlq")
+    assert "answered: Q1: which queue? --- dlq" in t1.notes
+    assert not [n for n in t1.notes if n.startswith("after build:")]
+    pm = [c for c in runner.calls if c["role"] == "pm"]
+    assert len(pm) == 1 and "send to dlq" in pm[0]["prompt"]
+
+
+def test_a_draft_with_an_unfolded_answer_is_not_promoted(world, monkeypatch):
+    d, rec, runner, _ = world.make(task("t1", q=["Q1: which queue?"]))
+    answer_after_the_fold_check(world, d, monkeypatch)
+    follow_up = entry("t1", q=["Q2: how many retries?"])
+    d.planner_runner = FakeRunner({"fold": [folded(follow_up)]})
+    bounded(d, monkeypatch)
+    assert d.run(rec.slug) == EXIT_ANSWERS
+    t1 = world.load(rec.slug).task("t1")
+    assert (t1.status, t1.open_questions) == ("draft", ["Q2: how many retries?"])
+    assert runner.calls == []
+
+
+def test_a_promotion_during_a_fold_survives_the_refold(world, monkeypatch):
+    d, rec, _, _ = world.make(
+        task("t1", q=["Q1: which queue?"]), task("t2", deps=["t1"]), gated=True
+    )
+    slug = rec.slug
+    answer_question(world.state, slug, "t1", 1, "Q1: which queue?", "dlq-main")
+
+    class PromoteDuringFold(FakeRunner):
+        def run(self, **kw):
+            if kw["role"] == "fold" and not self.calls:
+                assert lock_free(world.state, slug)
+                promote_task(world.state, slug, "t2")
+            return super().run(**kw)
+
+    d.planner_runner = planner_runner = PromoteDuringFold(
+        {"fold": [folded(entry("t1")), folded(entry("t1"))]}
+    )
+    bounded(d, monkeypatch)
+    assert d.run(slug) == EXIT_GATED
+    assert len(planner_runner.calls) == 2
+    after = world.load(slug)
+    assert after.fold_runs == 2
+    assert (after.task("t1").status, after.task("t2").status) == ("draft", "ready")
+    assert "answered: Q1: which queue? --- dlq-main" in after.task("t1").notes
 
 
 def test_a_cancelled_tasks_questions_never_hold_the_run(world, monkeypatch, capsys):
