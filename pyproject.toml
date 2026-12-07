@@ -21,7 +21,7 @@ dev = ["pytest>=9", "ruff>=0.17"]
 claude-graph = "claude_graph.cli:main"
 
 [tool.setuptools]
-packages = ["claude_graph", "claude_graph.ui"]
+packages = ["claude_graph", "claude_graph.ui", "claude_graph.project"]
 
 [tool.setuptools.package-data]
 claude_graph = ["roles/*.md", "ui/*.html"]
