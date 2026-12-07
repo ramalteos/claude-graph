@@ -13,6 +13,10 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from claude_graph.project.panel import AnswerError, answer_question
+from claude_graph.project.plan import PROJECT_SLUG, TASK_REF
+from claude_graph.project.record import pid_path
+from claude_graph.running import live_pid
 from claude_graph.state import TASK_ID
 from claude_graph.ui.data import Store
 
@@ -26,6 +30,7 @@ SUPPORTED = (
     "remove-worktree",
     "delete-task",
     "purge",
+    "answer",
 )
 
 
@@ -104,10 +109,47 @@ class Actions:
             return _no(f"task {task_id} has no pull request")
         return self._spawn(["--resume", task_id, "--review"], [snap["repo"]], task_id)
 
-    def _spawn(self, options: list[str], positionals: list[str], label: str) -> dict:
-        """`claude-graph run <options> -- <positionals>`; `--` protects a leading-dash request."""
+    def _answer(self, arg: str) -> dict:
+        """Save one answer; a running driver reads it at its next task boundary, else resume."""
+        try:
+            spec = json.loads(arg or "{}")
+        except json.JSONDecodeError:
+            return _no("answer needs a JSON object: project, task, n, question, text")
+        if not isinstance(spec, dict):
+            return _no("answer needs a JSON object")
+        project, task, n = spec.get("project"), spec.get("task"), spec.get("n")
+        question, text = spec.get("question"), spec.get("text")
+        if not (isinstance(project, str) and PROJECT_SLUG.match(project)):
+            return _no("bad project slug")
+        if not (isinstance(task, str) and TASK_REF.match(task)):
+            return _no("bad task id")
+        if not isinstance(n, int) or isinstance(n, bool):
+            return _no("n must be an integer")
+        if not (isinstance(question, str) and isinstance(text, str)):
+            return _no("question and text must be strings")
+        state = self.store.state_dir
+        try:
+            answer_question(state, project, task, n, question, text)
+        except AnswerError as e:
+            return _no(str(e))
+        if live_pid(pid_path(state, project)):
+            return {
+                "ok": True,
+                "output": "saved; the running driver picks it up at its next task boundary",
+            }
+        res = self._spawn(
+            ["--resume", "--project", project], [], f"project-{project}", command="do"
+        )
+        res["output"] = "saved; " + res["output"]
+        return res
+
+    def _spawn(
+        self, options: list[str], positionals: list[str], label: str, command: str = "run"
+    ) -> dict:
+        """`claude-graph <command> <options> -- <positionals>`; `--` protects a leading-dash
+        request."""
         base = self.runner_argv or [sys.executable, "-m", "claude_graph.cli"]
-        full = [*base, "run", *options, "--engine", self.engine]
+        full = [*base, command, *options, "--engine", self.engine]
         if self.claude_box:
             full += ["--runner", str(self.claude_box)]
         full += ["--", *positionals]

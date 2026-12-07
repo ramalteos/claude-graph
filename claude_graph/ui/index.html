@@ -128,6 +128,10 @@ form.new textarea { min-height: 90px; }
     <summary>Needs you <span class="dim" id="attentioncount"></span></summary>
     <div class="scroll tight" id="attention"></div>
   </details>
+  <details class="sec" id="sec-questions" open hidden>
+    <summary>Waiting on you <span class="dim" id="questionscount"></span></summary>
+    <div class="scroll tight" id="questions"></div>
+  </details>
   <details class="sec" id="sec-board" open>
     <summary>Tasks <span class="dim" id="taskscount"></span></summary>
     <div class="board" id="board" style="padding:12px"></div>
@@ -175,7 +179,7 @@ form.new textarea { min-height: 90px; }
   <pre id="body"></pre>
 </div>
 <script>
-const API_EXPECTED = 2;
+const API_EXPECTED = 3;
 const ACTION_TOKEN = "__ACTION_TOKEN__";
 const ACTIONS_ON = ACTION_TOKEN.length > 0;
 const ROLES = ["pm", "architect", "coder", "qa", "reviewer"];
@@ -230,6 +234,15 @@ function render(s) {
   setHTML("attention", s.attention.map(a => `
     <div class="att"><span class="dot ${a.kind === "login" ? "bad" : "warn"}"></span><span class="what">${a.task_id ? `<span class="tid">${esc(a.task_id)}</span>` : ""}${esc(a.text)}</span>
       ${a.task_id ? openBtn("task", a.task_id, "", "open") : ""}${a.box ? btn("stop-box", a.box, "stop box", "danger") : ""}${a.kind === "task" ? btn("resume", a.task_id, "resume") : ""}</div>`).join(""));
+
+  // waiting on you: unanswered project questions, grouped by project
+  const qs = s.questions || [];
+  $("sec-questions").hidden = !qs.length;
+  $("questionscount").textContent = qs.length || "";
+  const qrow = (q) => `<div class="att"><span class="what"><span class="tid">${esc(q.task)}</span>${esc(q.task_title)}<br>${esc(q.question)}${ACTIONS_ON ? "" : `<br><span class="mono dim">answer with: claude-graph answer --project ${esc(q.project)}</span>`}</span>${ACTIONS_ON ? `<input class="qtext" maxlength="2000" placeholder="your answer, one line" style="flex:1" data-key="${esc(q.project + "/" + q.task + "/" + q.n)}"><button data-answer="1" data-project="${esc(q.project)}" data-task="${esc(q.task)}" data-n="${esc(q.n)}" data-question="${esc(q.question)}">Save</button>` : ""}</div>`;
+  const byProject = {};
+  for (const q of qs) (byProject[q.project] || (byProject[q.project] = { title: q.project_title, rows: [] })).rows.push(q);
+  setHTML("questions", Object.entries(byProject).map(([slug, g]) => `<div class="dim" style="padding:9px 14px 0"><b>${esc(g.title)}</b> <span class="mono">${esc(slug)}</span>${g.rows[0].driver ? " · driver running" : ""}</div>${g.rows.map(qrow).join("")}`).join(""));
 
   // board
   $("taskscount").textContent = s.tasks.length || "";
@@ -410,6 +423,14 @@ async function postAction(action, arg) {
 
 // --- wiring ---------------------------------------------------------------------------
 document.addEventListener("click", (e) => {
+  const ans = e.target.closest("[data-answer]");
+  if (ans) {
+    const input = ans.parentElement.querySelector("input.qtext");
+    const text = input.value.trim();
+    if (!text) return;
+    const d = ans.dataset;
+    return act("answer", JSON.stringify({ project: d.project, task: d.task, n: Number(d.n), question: d.question, text }), true);
+  }
   const el = e.target.closest("[data-act],[data-open]");
   if (!el) return;
   if (el.dataset.act) return act(el.dataset.act, el.dataset.arg || "");

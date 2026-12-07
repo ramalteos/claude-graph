@@ -13,11 +13,13 @@ from typing import NamedTuple
 
 from claude_graph.config import DEFAULT_EFFORT, DEFAULT_MODELS
 from claude_graph.login import login_verdict
+from claude_graph.project.plan import topo_order
+from claude_graph.project.record import STARTED, list_records, pid_path, unanswered
 from claude_graph.roles import ROLE_NAMES
 from claude_graph.running import is_orchestrator as _is_orchestrator  # noqa: F401
 from claude_graph.running import live_pid
 
-API_VERSION = 2  # 2: the prs list
+API_VERSION = 3  # 2: the prs list; 3: project questions
 STALL_AFTER_S = 1200  # a box silent this long is worth a look
 
 
@@ -260,6 +262,36 @@ class Store:
         )
         return {k: snap.get(k) for k in keys}
 
+    def questions(self) -> list[dict]:
+        """Every unanswered question of an active project, from the records, in task order."""
+        out = []
+        for rec in list_records(self.state_dir):
+            if rec.status != "active":
+                continue
+            driver = live_pid(pid_path(self.state_dir, rec.slug)) is not None
+            by_id = {t.id: t for t in rec.tasks}
+            try:
+                order = topo_order(rec.tasks)
+            except Exception:  # noqa: BLE001 — a malformed plan still lists its questions
+                order = list(by_id)
+            for task_id in order:
+                task = by_id[task_id]
+                if task.status in STARTED or task.status == "cancelled":
+                    continue
+                for n, question in unanswered(task):
+                    out.append(
+                        {
+                            "project": rec.slug,
+                            "project_title": rec.title,
+                            "task": task.id,
+                            "task_title": task.title,
+                            "n": n,
+                            "question": question,
+                            "driver": driver,
+                        }
+                    )
+        return out
+
     def state(self) -> dict:
         loaded = self.load()
         tasks = self.tasks(loaded)
@@ -272,6 +304,7 @@ class Store:
             "state_dir": str(self.state_dir),
             "tasks": tasks,
             "prs": _pull_requests(tasks),
+            "questions": self.questions(),
             "boxes": self.boxes(loaded),
             "attention": self.attention(tasks),
             "timeline": self.timeline(loaded=loaded),

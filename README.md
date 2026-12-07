@@ -284,6 +284,10 @@ Data, polled every 3 s from one `/api/state` call:
 - **In flight** — one card per box: role, task, model, effort, elapsed, box name;
 - **Needs you** — expired login, failed / exhausted / stopped tasks (orchestrator died
   mid-run), boxes silent for over 20 minutes;
+- **Waiting on you** — every unanswered question of an active project, grouped by project
+  (hidden when there are none). With `--actions`, type a one-line answer and Save: a running
+  project driver reads it at its next task boundary, otherwise `claude-graph do --resume
+  --project <slug>` is started. Without `--actions` the row shows `claude-graph answer`;
 - **Tasks** — a board by status (`running`, `stopped`, `failed`, `exhausted`, `done`);
   each card shows the pipeline strip with the live node, iteration, cost, branch, the PR
   with its CI state, commits ahead of base with a diffstat, QA and review verdicts, the

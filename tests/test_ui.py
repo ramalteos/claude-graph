@@ -237,7 +237,7 @@ def test_index_without_actions_has_no_token(ui):
 def test_state_has_every_section(ui, alive):
     base, _, tmp = ui
     s = json.loads(get(base + "/api/state")[1])
-    assert s["api_version"] == 2 and s["engine"] == "fake"
+    assert s["api_version"] == 3 and s["engine"] == "fake"
     assert s["login"] == "missing"
     t = s["tasks"][0]
     assert t["task_id"] == "t1" and t["status"] == "running"
@@ -312,7 +312,7 @@ def test_page_carries_token_and_rejects_bad_ones(ui_actions):
         {
             "ok": False,
             "output": "unsupported action 'nonsense'; supported: run, resume, review, "
-            "stop-box, cancel, remove-worktree, delete-task, purge",
+            "stop-box, cancel, remove-worktree, delete-task, purge, answer",
         },
     )
 
@@ -788,3 +788,127 @@ def test_state_lists_pull_requests_newest_first(world):
         "status": "done",
         "updated_at": "2026-10-28T11:00:00+00:00",
     }
+
+
+# --- project questions ---------------------------------------------------------------
+
+
+@pytest.fixture
+def project(world, monkeypatch):
+    from claude_graph.project import panel as pn
+    from claude_graph.project.record import Objective, ProjectRecord, TaskRecord, save_record
+
+    state, tmp = world
+    root = tmp / "root"
+    root.mkdir()
+    monkeypatch.setenv("CLAUDE_BOX_ROOT", str(root))
+
+    def task(task_id, questions=()):
+        return TaskRecord(
+            id=task_id,
+            title=f"Task {task_id}",
+            description="d",
+            target_repo="api",
+            context="c",
+            acceptance_criteria=["works"],
+            depends_on=[],
+            open_questions=list(questions),
+        )
+
+    record = ProjectRecord(
+        slug="dlq",
+        title="Dead letters",
+        description="d",
+        context="c",
+        request="r",
+        objective=Objective(goal="g", why_now="w", done_when=["x"], not_doing=["y"]),
+        tasks=[task("t1", ["Q1: which queue?"])],
+        panel=str(tmp / "panel"),
+    )
+    save_record(state, record)
+    pn.render_project(record)
+    return state, tmp
+
+
+def answer_arg(**over):
+    spec = {
+        "project": "dlq",
+        "task": "t1",
+        "n": 1,
+        "question": "Q1: which queue?",
+        "text": "dlq-main",
+    }
+    return json.dumps({**spec, **over})
+
+
+def record_questions(state):
+    from claude_graph.project.record import load_record
+
+    return load_record(state, "dlq").task("t1").open_questions
+
+
+def test_state_lists_unanswered_questions(ui, project):
+    base, _, _ = ui
+    s = json.loads(get(base + "/api/state")[1])
+    assert s["api_version"] == 3
+    assert s["questions"] == [
+        {
+            "project": "dlq",
+            "project_title": "Dead letters",
+            "task": "t1",
+            "task_title": "Task t1",
+            "n": 1,
+            "question": "Q1: which queue?",
+            "driver": False,
+        }
+    ]
+
+
+def test_answer_writes_the_line_and_spawns_a_resume(ui_actions, project):
+    base, state, tmp, ctx = ui_actions
+    status, out = post(base, "answer", answer_arg(), ctx.token)
+    assert out["ok"], out
+    want = "Q1: which queue? --- dlq-main"
+    assert record_questions(state) == [want]
+    assert want in (tmp / "panel" / "projects" / "dlq" / "tasks" / "t1.md").read_text()
+    wait_for(lambda: (tmp / "runner.argv").exists())
+    argv = (tmp / "runner.argv").read_text().splitlines()
+    assert argv[0] == "do" and argv[1:4] == ["--resume", "--project", "dlq"]
+
+
+def test_answer_does_not_spawn_while_a_driver_is_live(ui_actions, project):
+    base, state, tmp, ctx = ui_actions
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "claude_graph"])
+    try:
+        (state / "projects" / "dlq.pid").write_text(str(proc.pid))
+        status, out = post(base, "answer", answer_arg(), ctx.token)
+        assert out["ok"] and "picks it up" in out["output"], out
+        time.sleep(1)
+        assert not (tmp / "runner.argv").exists()
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"project": "../x"},
+        {"task": "t9"},
+        {"question": "Q1: stale?"},
+        {"text": "a\nb"},
+        {"n": "1"},
+    ],
+)
+def test_answer_refusals(ui_actions, project, over):
+    base, state, tmp, ctx = ui_actions
+    status, out = post(base, "answer", answer_arg(**over), ctx.token)
+    assert out["ok"] is False, out
+    assert record_questions(state) == ["Q1: which queue?"]
+    assert not (tmp / "runner.argv").exists()
+
+
+def test_page_has_the_waiting_on_you_section(ui):
+    base, _, _ = ui
+    body = get(base + "/")[1]
+    assert 'id="sec-questions"' in body and "Waiting on you" in body
