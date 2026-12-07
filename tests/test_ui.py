@@ -1,5 +1,7 @@
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -11,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_graph.ui.server import UiContext, serve
+from claude_graph.ui.server import INDEX, UiContext, serve
 
 FAKE_BOX = Path(__file__).parent / "fake_claude_box.sh"
 QA_LOG = (
@@ -912,3 +914,106 @@ def test_page_has_the_waiting_on_you_section(ui):
     base, _, _ = ui
     body = get(base + "/")[1]
     assert 'id="sec-questions"' in body and "Waiting on you" in body
+
+
+# --- the page script, run under node with a stand-in DOM -----------------------------
+
+NODE = shutil.which("node")
+
+# A browser serialises `'` back unescaped, and `"` too in text: the innerHTML it reads back
+# never equals a template that esc() wrote `&#39;` or `&quot;` into.
+FAKE_DOM = r"""
+const unesc = (s) => s.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+const document = { activeElement: null };
+class Input {
+  constructor(key) {
+    this.dataset = { key };
+    this.value = "";
+    this.selectionStart = this.selectionEnd = 0;
+  }
+  focus() { document.activeElement = this; }
+  setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }
+}
+class Section {
+  constructor() { this.html = ""; this.writes = 0; this.inputs = []; }
+  get innerHTML() {
+    const text = (m, t) => ">" + t.replace(/&quot;/g, '"') + "<";
+    return this.html.replace(/&#39;/g, "'").replace(/>([^<]*)</g, text);
+  }
+  set innerHTML(h) {
+    this.html = h;
+    this.writes++;
+    const keys = [...h.matchAll(/<input[^>]*data-key="([^"]*)"/g)];
+    this.inputs = keys.map((m) => new Input(unesc(m[1])));
+  }
+  querySelectorAll(sel) {
+    if (!sel.includes("data-key")) throw new Error("unexpected selector " + sel);
+    return this.inputs;
+  }
+  contains(node) { return this.inputs.includes(node); }
+}
+const sections = {};
+const $ = (id) => sections[id] || (sections[id] = new Section());
+"""
+
+POLLS = r"""
+const row = (n, q) => `<div class="att"><span class="what">${q}</span>` +
+  `<input class="qtext" data-key="dlq/t1/${n}"><button data-question="${q}">Save</button></div>`;
+const one = row(1, "Q1: what&#39;s the port?") + row(2, "Q2: use the &quot;dlq&quot; topic?");
+setHTML("questions", one);
+const s = $("questions");
+s.inputs[0].value = "8080";
+s.inputs[1].value = "yes";
+s.inputs[1].focus();
+s.inputs[1].setSelectionRange(1, 2);
+setHTML("questions", one);  // a poll that changed nothing
+const unchanged = s.writes;
+setHTML("questions", one + row(3, "Q3: which region?"));  // a poll that adds a question
+const typed = s.inputs[1];
+console.log(JSON.stringify({
+  unchanged,
+  writes: s.writes,
+  values: s.inputs.map((i) => i.value),
+  focused: document.activeElement === typed,
+  selection: [typed.selectionStart, typed.selectionEnd],
+}));
+"""
+
+
+def page_script() -> str:
+    return re.search(r"<script>\n(.*?)</script>", INDEX.read_text(encoding="utf-8"), re.S)[1]
+
+
+def node(path: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [NODE, str(path)], capture_output=True, text=True, timeout=30, check=False
+    )
+
+
+@pytest.mark.skipif(NODE is None, reason="needs node")
+def test_page_script_is_valid_javascript(tmp_path):
+    script = tmp_path / "page.js"
+    script.write_text(page_script(), encoding="utf-8")
+    proc = subprocess.run(
+        [NODE, "--check", str(script)], capture_output=True, text=True, timeout=30, check=False
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.skipif(NODE is None, reason="needs node")
+def test_a_poll_keeps_typed_answers_when_questions_carry_quotes(tmp_path):
+    set_html = re.search(
+        r"(?:const rendered[^\n]*\n)?function setHTML\(id, html\) \{(?:[^\n]*\}\n|.*?\n\}\n)",
+        page_script(),
+        re.S,
+    )
+    assert set_html, "setHTML not found in the page script"
+    harness = tmp_path / "polls.js"
+    harness.write_text(FAKE_DOM + set_html[0] + POLLS, encoding="utf-8")
+    proc = node(harness)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["unchanged"] == 1  # nothing changed: the section is left alone
+    assert out["writes"] == 2
+    assert out["values"] == ["8080", "yes", ""]
+    assert out["focused"] and out["selection"] == [1, 2]

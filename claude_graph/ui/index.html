@@ -194,7 +194,22 @@ let seenDone = new Set();
 function dur(sec) { if (sec == null) return ""; sec = Math.max(0, Math.round(sec)); return sec < 60 ? sec + "s" : sec < 3600 ? Math.floor(sec / 60) + "m" + (sec % 60) + "s" : Math.floor(sec / 3600) + "h" + Math.floor((sec % 3600) / 60) + "m"; }
 function ago(iso) { if (!iso) return ""; const s = (Date.now() - Date.parse(iso)) / 1000; return s < 90 ? Math.round(s) + "s ago" : s < 5400 ? Math.round(s / 60) + "m ago" : Math.round(s / 3600) + "h ago"; }
 function money(x) { return "$" + (x || 0).toFixed(2); }
-function setHTML(id, html) { const e = $(id); if (e.innerHTML !== html) e.innerHTML = html; }
+// innerHTML never reads back equal to esc()'s &#39; / &quot;, so compare with the template
+// rendered last; a rewrite keeps typed answers and the cursor, matched by data-key
+const rendered = new Map();
+function setHTML(id, html) {
+  if (rendered.get(id) === html) return;
+  rendered.set(id, html);
+  const e = $(id), typed = new Map(), active = document.activeElement;
+  for (const i of e.querySelectorAll("input[data-key]")) typed.set(i.dataset.key, i.value);
+  const focusKey = e.contains(active) ? active.dataset.key : undefined;
+  const sel = focusKey ? [active.selectionStart, active.selectionEnd] : null;
+  e.innerHTML = html;
+  for (const i of e.querySelectorAll("input[data-key]")) {
+    if (typed.has(i.dataset.key)) i.value = typed.get(i.dataset.key);
+    if (i.dataset.key === focusKey) { i.focus(); i.setSelectionRange(...sel); }
+  }
+}
 function btn(action, arg, label, cls) { return ACTIONS_ON ? `<button data-act="${esc(action)}" data-arg="${esc(arg)}" class="${cls || ""}">${esc(label)}</button>` : ""; }
 function openBtn(kind, task, name, label) { return `<button data-open="${esc(kind)}" data-task="${esc(task)}" data-name="${esc(name || "")}">${esc(label)}</button>`; }
 
