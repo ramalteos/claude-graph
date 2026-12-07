@@ -5,28 +5,30 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
-import signal
 import subprocess
 import sys
-import threading
-import unicodedata
-from collections.abc import Callable
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.graph import START
 
 from claude_graph.boxes import ClaudeBoxRunner
 from claude_graph.config import DEFAULT_ENGINE, find_claude_box, load_settings, state_dir
 from claude_graph.github import GhGitHub
 from claude_graph.graph import build_graph
-from claude_graph.review import REPLY_RULES
+from claude_graph.running import RunError as CliError
+from claude_graph.running import branch_exists as _branch_exists
+from claude_graph.running import drive as _drive
+from claude_graph.running import free_id as _free_id
+from claude_graph.running import interrupt_on_signals as _interrupt_on_signals  # noqa: F401
+from claude_graph.running import last_node as _last_node
+from claude_graph.running import make_slug as _slug
+from claude_graph.running import release_pid as _release_pid  # noqa: F401
+from claude_graph.running import reopen as _reopen
+from claude_graph.running import restore_signals as _restore_signals  # noqa: F401
+from claude_graph.running import thread_config as _cfg
 from claude_graph.state import (
     DEFAULT_MAX_ITERATIONS,
-    MAX_TASK_ID,
     TASK_ID,
     TaskState,
     initial_state,
@@ -42,10 +44,6 @@ def main(argv: list[str] | None = None) -> int:
     except CliError as e:
         print(f"claude-graph: {e}", file=sys.stderr)
         return 2
-
-
-class CliError(Exception):
-    pass
 
 
 ENGINES = ("container", "docker", "fake", "auto")  # what the runner's CLAUDE_BOX_ENGINE accepts
@@ -263,49 +261,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if final["status"] == "done" else 1
 
 
-_STOP_WORDS = frozenset(
-    "a an the and or of to for in on at by with is are be can which that this it me my i we "
-    "you please into from as".split()
-)
-
-
-def _slug(text: str) -> str:
-    """A task id from the request: ASCII, lowercase, up to five non-filler words that fit
-    MAX_TASK_ID; a URL counts as its last path segment (a ticket key, a PR number)."""
-    text = re.sub(r"https?://\S+", lambda m: m.group(0).rstrip("/").rsplit("/", 1)[-1], text)
-    ascii_text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
-    words = [w for w in re.split(r"[^a-z0-9]+", ascii_text.lower()) if w and w not in _STOP_WORDS]
-    if not words:
-        return "task"
-    slug = words[0][:MAX_TASK_ID]
-    for word in words[1:5]:
-        if len(slug) + 1 + len(word) > MAX_TASK_ID:
-            break
-        slug += f"-{word}"
-    return slug
-
-
-def _free_id(base: str, taken: Callable[[str], bool]) -> str:
-    """`base`, or `base-2`, `base-3`, … for a request that ran before."""
-    candidate, n = base, 2
-    while taken(candidate):
-        candidate, n = f"{base}-{n}", n + 1
-    return candidate
-
-
-def _branch_exists(repo: Path, name: str) -> bool:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", "-q", f"refs/heads/{name}"],
-        capture_output=True,
-        check=False,
-    )
-    return proc.returncode == 0
-
-
-def _cfg(task_id: str) -> dict:
-    return {"configurable": {"thread_id": task_id}}
-
-
 def _current_branch(repo: Path) -> str:
     """The checked-out branch, which the pull request targets; `main` when detached."""
     proc = subprocess.run(
@@ -317,12 +272,6 @@ def _current_branch(repo: Path) -> str:
     return proc.stdout.strip() or "main"
 
 
-def _last_node(values: TaskState) -> str:
-    """Node whose edge leads to what runs next: the last finished step's role, or START."""
-    steps = values.get("steps", [])
-    return steps[-1]["role"] if steps else START
-
-
 def _resume_publish(values: TaskState, *, force_on: bool, force_off: bool) -> bool:
     """`--publish` / `--no-publish` win; a task from before the publish step existed (no
     `publish` key) gets it; otherwise the task keeps what it was started with."""
@@ -331,107 +280,6 @@ def _resume_publish(values: TaskState, *, force_on: bool, force_off: bool) -> bo
     if force_on or "publish" not in values:
         return True
     return bool(values["publish"])
-
-
-def _reopen(
-    graph: Any,
-    config: dict,
-    values: TaskState,
-    new_cap: int | None,
-    extra: dict[str, Any] | None = None,
-    review: bool = False,
-) -> None:
-    """Put a finished task back on the graph: failed replays from the node before the failed
-    one; exhausted takes a higher cap and re-routes from the exhausting node; done sends the
-    coder back to the pull request's review comments, or with `review` asks the review bots
-    again, no box spent unless they find something."""
-    steps = values.get("steps", [])
-    update: dict[str, Any] = {"status": "running", **(extra or {})}
-    if values["status"] == "done" and review:
-        update.update(force_review=True, review_verdict="approve")
-        if new_cap:
-            update["max_iterations"] = new_cap
-        as_node = "reviewer"
-    elif values["status"] == "done":
-        cap = values["max_iterations"]
-        if values.get("iteration", 0) >= cap and (not new_cap or new_cap <= cap):
-            raise CliError(f"task used its {cap} coder runs; resume with --max-iterations > {cap}")
-        if new_cap:
-            update["max_iterations"] = new_cap
-        update["review_verdict"] = "changes"
-        update["review_notes"] = (
-            "Resumed after completion: read every review comment on the pull request "
-            f"(CodeRabbit and human).\n\n{REPLY_RULES}"
-        )
-        as_node = "reviewer"
-    elif values["status"] == "exhausted":
-        cap = values["max_iterations"]
-        if not new_cap or new_cap <= cap:
-            raise CliError(
-                f"task exhausted its {cap} coder runs; resume with --max-iterations > {cap}"
-            )
-        update["max_iterations"] = new_cap
-        as_node = _last_node(values)
-    else:
-        as_node = steps[-2]["role"] if len(steps) >= 2 else START
-        if new_cap:
-            update["max_iterations"] = new_cap
-    graph.update_state(config, update, as_node=as_node)
-
-
-def _drive(graph: Any, state: TaskState | None, config: dict, root: Path) -> TaskState:
-    """Run the graph, writing the task snapshot after every node so the UI can follow."""
-    final: TaskState = state or {}
-    task_id = (state or graph.get_state(config).values)["task_id"]
-    pid_file = root / "tasks" / f"{task_id}.pid"
-    pid_file.parent.mkdir(parents=True, exist_ok=True)
-    pid_file.write_text(str(os.getpid()), encoding="utf-8")  # the dashboard's liveness check
-    # an interrupt outside the box wait is safe: snapshots atomic, checkpoints transactional
-    previous = _interrupt_on_signals()
-    try:
-        # first snapshot: the task shows as running at once
-        _write_snapshot(root, state or graph.get_state(config).values)
-        for values in graph.stream(state, config, stream_mode="values"):
-            final = values
-            _write_snapshot(root, values)
-    finally:
-        _release_pid(pid_file)
-        _restore_signals(previous)
-    return final
-
-
-def _release_pid(pid_file: Path) -> None:
-    """Drop the pid file only if it is still ours; a run that died on a name collision must
-    not erase the orchestrator that owns the task."""
-    try:
-        if pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
-            pid_file.unlink()
-    except OSError:
-        pass
-
-
-def _interrupt_on_signals() -> dict[int, Any]:
-    """SIGTERM and SIGHUP take the Ctrl-C path, so the box is stopped and its record closed.
-    A SIGHUP already ignored (nohup) stays ignored. Returns what `_restore_signals` needs.
-    """
-    if threading.current_thread() is not threading.main_thread():
-        return {}
-
-    def interrupt(signum: int, frame: object) -> None:
-        raise KeyboardInterrupt
-
-    previous = {}
-    for signum in (signal.SIGTERM, signal.SIGHUP):
-        if signal.getsignal(signum) is signal.SIG_IGN:
-            continue
-        previous[signum] = signal.signal(signum, interrupt)
-    return previous
-
-
-def _restore_signals(previous: dict[int, Any]) -> None:
-    for signum, handler in previous.items():
-        if handler is not None:  # None: installed outside Python; nothing to put back
-            signal.signal(signum, handler)
 
 
 def _say(text: str) -> None:
@@ -521,15 +369,6 @@ def summary(state: TaskState) -> str:
 
 def _indent(text: str, limit: int = 1500) -> str:
     return "\n".join("    " + line for line in text[:limit].splitlines())
-
-
-def _write_snapshot(root: Path, state: TaskState) -> None:
-    tasks = root / "tasks"
-    tasks.mkdir(parents=True, exist_ok=True)
-    body = {**state, "updated_at": datetime.now(UTC).isoformat(timespec="seconds")}
-    tmp = tasks / f".{state['task_id']}.json.tmp"
-    tmp.write_text(json.dumps(body, indent=2, default=str), encoding="utf-8")
-    tmp.replace(tasks / f"{state['task_id']}.json")  # atomic: the UI never reads a half file
 
 
 if __name__ == "__main__":  # `python -m claude_graph.cli`: how the dashboard spawns a run

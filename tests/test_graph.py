@@ -7,14 +7,9 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from claude_graph.graph import Settings, build_graph
 from claude_graph.review import REPLY_RULES, SIGN
 from claude_graph.state import initial_state
-from fake_runner import FakeRunner, report, result
+from fake_runner import APPROVE, CODED, PLAN, QA_PASS, SPEC, FakeRunner, report, result
 
-SPEC = result(report({"spec": "THE-SPEC", "acceptance_criteria": ["AC-ONE", "AC-TWO"]}))
-PLAN = result(report({"plan": "THE-PLAN"}))
-CODED = result(report({"summary": "CODED-IT"}))
-QA_PASS = result(report({"passed": True, "report": "all green"}))
 QA_FAIL = result(report({"passed": False, "report": "QA-FAILED-X"}))
-APPROVE = result(report({"verdict": "approve", "notes": "lgtm"}))
 CHANGES = result(report({"verdict": "changes", "notes": "FIX-THIS"}))
 REDESIGN = result(report({"verdict": "redesign", "notes": "WRONG-PLACE"}))
 

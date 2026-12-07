@@ -14,6 +14,8 @@ from typing import NamedTuple
 from claude_graph.config import DEFAULT_EFFORT, DEFAULT_MODELS
 from claude_graph.login import login_verdict
 from claude_graph.roles import ROLE_NAMES
+from claude_graph.running import is_orchestrator as _is_orchestrator  # noqa: F401
+from claude_graph.running import live_pid
 
 API_VERSION = 2  # 2: the prs list
 STALL_AFTER_S = 1200  # a box silent this long is worth a look
@@ -25,23 +27,6 @@ class Loaded(NamedTuple):
     snap: dict | None
     metas: list[dict]
     pid: int | None
-
-
-def _is_orchestrator(pid: int) -> bool:
-    """A pid file outlives a SIGKILLed orchestrator and pids get reused: only a process whose
-    command line names this package counts. Unanswerable (no /proc, no ps) → trusted.
-    """
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:  # Linux
-            argv = f.read().replace(b"\0", b" ").decode(errors="replace")
-    except OSError:
-        try:  # macOS
-            argv = subprocess.run(
-                ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5
-            ).stdout
-        except (OSError, subprocess.TimeoutExpired):
-            return True
-    return "claude_graph" in argv or "claude-graph" in argv
 
 
 @dataclass
@@ -84,18 +69,7 @@ class Store:
         return sorted(ids)
 
     def pid(self, task_id: str) -> int | None:
-        path = self.state_dir / "tasks" / f"{task_id}.pid"
-        try:
-            pid = int(path.read_text(encoding="utf-8").strip())
-        except (OSError, ValueError):
-            return None
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return None
-        except PermissionError:
-            pass
-        return pid if _is_orchestrator(pid) else None
+        return live_pid(self.state_dir / "tasks" / f"{task_id}.pid")
 
     def load(self) -> dict[str, Loaded]:
         """Every task's files, read once; the views below take this so a poll reads each once."""

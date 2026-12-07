@@ -49,3 +49,10 @@ class FakeRunner:
 
     def roles(self) -> list[str]:
         return [c["role"] for c in self.calls]
+
+
+SPEC = result(report({"spec": "THE-SPEC", "acceptance_criteria": ["AC-ONE", "AC-TWO"]}))
+PLAN = result(report({"plan": "THE-PLAN"}))
+CODED = result(report({"summary": "CODED-IT"}))
+QA_PASS = result(report({"passed": True, "report": "all green"}))
+APPROVE = result(report({"verdict": "approve", "notes": "lgtm"}))
