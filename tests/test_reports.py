@@ -1,3 +1,5 @@
+import json
+
 from claude_graph.reports import ArchitectReport, QaReport, ReviewReport, parse_report
 
 
@@ -118,3 +120,24 @@ def test_pm_report_carries_an_optional_branch_slug():
         PmReport,
     )
     assert new is not None and new.slug == "optimize-product-read"
+
+
+def test_planner_report_is_strict():
+    from claude_graph.reports import PlannerReport
+
+    task = {
+        "id": "t1",
+        "title": "T",
+        "description": "d",
+        "target_repo": "api",
+        "acceptance_criteria": ["a"],
+    }
+    base = {
+        "project": {"slug": "p", "title": "P", "description": "d"},
+        "objective": {"goal": "g", "done_when": ["x"]},
+    }
+    ok = base | {"tasks": [task]}
+    assert parse_report(fenced(json.dumps(ok)), PlannerReport) is not None
+    bad = base | {"tasks": [task | {"depends_on": "t1"}]}
+    assert parse_report(fenced(json.dumps(bad)), PlannerReport) is None
+    assert parse_report(fenced(json.dumps(base)), PlannerReport) is None

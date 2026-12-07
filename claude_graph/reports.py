@@ -65,3 +65,53 @@ def parse_report[T: _Report](text: str | None, model: type[T]) -> T | None:
         except (json.JSONDecodeError, ValidationError):
             continue
     return None
+
+
+class PlannedProject(_Report):
+    slug: str
+    title: str
+    description: str
+    context: str = ""
+
+
+class PlannedObjective(_Report):
+    goal: str
+    why_now: str = ""
+    done_when: list[str]
+    not_doing: list[str] = []
+
+
+class PlannedTask(_Report):
+    id: str
+    title: str
+    description: str
+    target_repo: str
+    context: str = ""
+    acceptance_criteria: list[str]
+    depends_on: list[str] = []
+    open_questions: list[str] = []
+
+
+class PlannerReport(_Report):
+    project: PlannedProject
+    objective: PlannedObjective
+    tasks: list[PlannedTask]
+
+
+class FoldedTask(_Report):
+    """The full new state of one listed task."""
+
+    id: str
+    title: str
+    context: str
+    acceptance_criteria: list[str]
+    target_repo: str
+    depends_on: list[str]
+    open_questions: list[str]
+    cancelled: bool = False
+    reason: str = ""
+    note: str = ""
+
+
+class FoldReport(_Report):
+    tasks: list[FoldedTask]  # unlisted tasks stay as they are
