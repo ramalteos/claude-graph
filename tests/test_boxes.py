@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_graph.boxes import ClaudeBoxRunner
+from claude_graph.boxes import ClaudeBoxRunner, supports_base
 
 FAKE = Path(__file__).parent / "fake_claude_box.sh"
 SANDBOX_RUNNER = Path(__file__).resolve().parents[1] / "sandbox" / "claude-box"
@@ -188,6 +188,86 @@ def test_contract_with_the_real_runner_under_its_fake_engine(tmp_path, monkeypat
     assert "claude-box-graph-ct1-coder-1" in argv and "PROMPT-MARKER" in argv
     assert "SYS-MARKER" in argv and "opus" in argv
     runner.remove_worktree(task_id="ct1", repo=repo)  # the removal path exits 0 too
+
+
+def _real_runner_env(tmp_path, monkeypatch):
+    for var, sub in {
+        "HOME": "home",
+        "CLAUDE_BOX_ROOT": "root",
+        "CLAUDE_BOX_STATE": "state",
+        "CLAUDE_BOX_CONFIG_HOME": "config",
+        "CLAUDE_BOX_FAKE_STATE": "fake",
+    }.items():
+        (tmp_path / sub).mkdir(exist_ok=True)
+        monkeypatch.setenv(var, str(tmp_path / sub))
+    (tmp_path / "config" / ".credentials.json").write_text('{"fake": true}\n')
+
+
+def _run_kw(tmp_path, **kw):
+    return dict(
+        role="coder",
+        task_id="t1",
+        attempt=1,
+        repo=tmp_path,
+        system_prompt="SYS",
+        prompt="PROMPT",
+        model="opus",
+        effort="high",
+        **kw,
+    )
+
+
+def test_no_worktree_omits_worktree_and_branch(tmp_path, argv_file):
+    runner(tmp_path).run(**_run_kw(tmp_path, worktree=False))
+    argv = calls(tmp_path / "argv.headless")[0]
+    assert "--worktree" not in argv and "--branch" not in argv
+    assert argv[2:4] == ["headless", str(tmp_path)]
+
+
+def test_base_is_passed_with_the_worktree(tmp_path, argv_file):
+    runner(tmp_path).run(**_run_kw(tmp_path, base="origin/main"))
+    argv = "\n".join(calls(tmp_path / "argv.headless")[0])
+    assert "--worktree\nt1" in argv
+    assert argv.index("--worktree\nt1") < argv.index("--base\norigin/main")
+
+
+@pytest.mark.skipif(not SANDBOX_RUNNER.is_file(), reason="sandbox submodule not checked out")
+def test_real_runner_cuts_the_worktree_from_base(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    repo = root / "demo"
+    repo.mkdir(parents=True)
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    head = subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    subprocess.run([*git, "branch", "dep"], check=True)
+    subprocess.run([*git, "checkout", "-q", "dep"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "dep"], check=True)
+    dep = subprocess.run(
+        [*git, "rev-parse", "dep"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    subprocess.run([*git, "checkout", "-q", "-"], check=True)
+    _real_runner_env(tmp_path, monkeypatch)
+    real = ClaudeBoxRunner(claude_box=SANDBOX_RUNNER, engine="fake", log_dir=tmp_path / "logs")
+    r = real.run(**{**_run_kw(tmp_path, base="dep"), "task_id": "bt1", "repo": repo})
+    assert r.exit_code == 0, r.log_path.read_text()
+    assert r.base_sha == dep and r.base_sha != head
+    real.remove_worktree(task_id="bt1", repo=repo)
+
+
+@pytest.mark.skipif(not SANDBOX_RUNNER.is_file(), reason="sandbox submodule not checked out")
+def test_supports_base_on_a_current_runner(tmp_path, monkeypatch):
+    _real_runner_env(tmp_path, monkeypatch)
+    assert supports_base(SANDBOX_RUNNER, "fake") is True
+
+
+def test_supports_base_false_on_an_old_runner(tmp_path):
+    old = tmp_path / "old.sh"
+    old.write_text("#!/bin/sh\necho \"claude-box: unknown flag for 'headless': --base\"\nexit 1\n")
+    old.chmod(0o755)
+    assert supports_base(old, "fake") is False
 
 
 def test_stop_survives_a_vanished_runner(tmp_path):

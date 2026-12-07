@@ -51,6 +51,8 @@ class BoxRunner(Protocol):
         prompt: str,
         model: str,
         effort: str,
+        worktree: bool = True,
+        base: str | None = None,
     ) -> BoxResult: ...
 
     def remove_worktree(self, *, task_id: str, repo: Path) -> None: ...
@@ -74,6 +76,8 @@ class ClaudeBoxRunner:
         prompt: str,
         model: str,
         effort: str,
+        worktree: bool = True,
+        base: str | None = None,
     ) -> BoxResult:
         name = box_name(task_id, role, attempt)
         stem = self.log_dir / task_id / f"{attempt:02d}-{role}"
@@ -89,10 +93,17 @@ class ClaudeBoxRunner:
             str(repo),
             "--name",
             name,
-            "--worktree",
-            task_id,
-            "--branch",
-            BRANCH_PREFIX + task_id,
+            *(
+                [
+                    "--worktree",
+                    task_id,
+                    "--branch",
+                    BRANCH_PREFIX + task_id,
+                    *(["--base", base] if base else []),
+                ]
+                if worktree
+                else []
+            ),
             "--prompt-file",
             str(prompt_file),
             "--system-prompt-file",
@@ -182,6 +193,29 @@ class ClaudeBoxRunner:
             )
         except (OSError, subprocess.TimeoutExpired):
             pass
+
+
+def supports_base(claude_box: Path, engine: str) -> bool:
+    """False when the runner predates `headless --base` (it names the flag unknown).
+
+    The probe omits --worktree on purpose: a current runner refuses with "--base needs
+    --worktree", an old one with "unknown flag". Any other failure answers True, so the
+    real error surfaces at the first box.
+    """
+    env = ClaudeBoxRunner(claude_box=claude_box, engine=engine, log_dir=Path())._env()
+    try:
+        proc = subprocess.run(
+            [str(claude_box), "headless", "--base", "HEAD"],
+            stdin=subprocess.DEVNULL,
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return "unknown flag for 'headless': --base" not in proc.stdout + proc.stderr
 
 
 def _now() -> str:
