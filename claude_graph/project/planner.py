@@ -19,6 +19,7 @@ from claude_graph.project.record import (
     ProjectRecord,
     TaskRecord,
     split_question,
+    unanswered,
 )
 from claude_graph.reports import FoldedTask, FoldReport, PlannerReport, parse_report
 from claude_graph.roles import system_prompt
@@ -271,6 +272,9 @@ def apply_fold(record: ProjectRecord, report: FoldReport) -> tuple[list[TaskReco
                     f"after build: {entry.note or 'the plan changed: ' + ', '.join(changed)}"
                 )
                 lines.append(f"an answer changed {task.id} after it was built — check its PR")
+    for task in tasks:  # a question holds back its task, even one already promoted
+        if task.status == "ready" and (unanswered(task) or not task.target_repo):
+            task.status = "draft"
     return tasks, lines
 
 

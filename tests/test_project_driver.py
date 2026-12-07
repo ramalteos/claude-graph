@@ -732,6 +732,50 @@ def test_a_promotion_during_a_fold_survives_the_refold(world, monkeypatch):
     assert "answered: Q1: which queue? --- dlq-main" in after.task("t1").notes
 
 
+@pytest.mark.parametrize(
+    "fold_t1",
+    [
+        {"q": ["Q1: which port?"]},
+        {"repo": "", "q": ["Q1: which repo?"]},
+    ],
+    ids=["new-question", "emptied-repo"],
+)
+def test_a_fold_that_reopens_a_ready_task_puts_it_back_to_draft(world, monkeypatch, fold_t1):
+    d, rec, runner, _ = world.make(
+        task("t1"),
+        task("t2", "infra", q=["Q1: which queue?"]),
+        task_scripts=happy("one"),
+        gated=True,
+    )
+    promote_task(world.state, rec.slug, "t1")
+    answer_question(world.state, rec.slug, "t2", 1, "Q1: which queue?", "dlq-main")
+    d.planner_runner = FakeRunner({"fold": [folded(entry("t1", **fold_t1), entry("t2", "infra"))]})
+    bounded(d, monkeypatch)
+    assert d.run(rec.slug) == EXIT_GATED
+    assert runner.calls == []
+    t1 = world.load(rec.slug).task("t1")
+    assert (t1.status, t1.open_questions) == ("draft", fold_t1["q"])
+
+
+@pytest.mark.parametrize(
+    "repo, questions",
+    [("api", ["Q1: which port?"]), ("", [])],
+    ids=["open-question", "no-repo"],
+)
+def test_a_ready_task_with_an_open_question_or_no_repo_is_never_built(
+    world, monkeypatch, repo, questions
+):
+    d, rec, runner, _ = world.make(task("t1"), task_scripts=happy("one"))
+    edited = world.load(rec.slug)
+    t1 = edited.task("t1")
+    t1.status, t1.target_repo, t1.open_questions = "ready", repo, questions
+    save_record(world.state, edited)
+    bounded(d, monkeypatch)
+    assert d.run(rec.slug) == EXIT_ANSWERS
+    assert runner.calls == []
+    assert world.load(rec.slug).task("t1").graph_task == ""
+
+
 def test_a_cancelled_tasks_questions_never_hold_the_run(world, monkeypatch, capsys):
     d, rec, _, _ = world.make(task("t1"), task("t2", "infra"), task_scripts=happy("two"))
     cancelled = world.load(rec.slug)

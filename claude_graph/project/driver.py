@@ -141,8 +141,9 @@ def _runnable(
 ) -> bool:
     """Whether this run should build (or continue, or retry) the task now. A task that already
     ran in this run is not runnable again: a failure would otherwise loop forever. A task with
-    an answer the fold has not taken yet waits for that fold."""
-    if task.id in tried or has_answers(task):
+    an answer the fold has not taken yet waits for that fold; one with an open question or no
+    repo is never built."""
+    if task.id in tried or has_answers(task) or unanswered(task) or not task.target_repo:
         return False
     retry = task.status == "blocked" and (
         task.graph_status == "failed" or (task.graph_status == "exhausted" and reopen_exhausted)
