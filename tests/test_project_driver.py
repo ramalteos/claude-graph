@@ -214,6 +214,26 @@ def test_same_repo_dependency_stacks_on_its_branch(world):
     assert gh.bases == ["main", "feat/one"]
 
 
+def test_a_merged_ancestor_is_not_stacked_on(world):
+    d, rec, runner, gh = world.make(
+        task("t1"),
+        task("t2", deps=["t1"]),
+        task_scripts=scripts(happy("one"), happy("two")),
+        gated=True,
+    )
+    promote_task(world.state, rec.slug, "t1")
+    assert d.run(rec.slug) == EXIT_GATED
+    gh.states = {7: "MERGED"}
+    promote_task(world.state, rec.slug, "t2")
+    assert d.run(rec.slug) == EXIT_DONE
+    after = world.load(rec.slug)
+    assert (after.task("t1").status, after.task("t2").status) == ("done", "in-review")
+    t2_calls = [c for c in runner.calls if c["task_id"].endswith("-t2")]
+    assert {c["base"] for c in t2_calls} == {"origin/main"}
+    assert gh.fetched == [world.root / "api", world.root / "api"]
+    assert gh.bases == ["main", "main"]
+
+
 def test_a_first_task_starts_from_origin_default(world):
     d, rec, runner, gh = world.make(
         task("t1"), task("t2", deps=["t1"]), task_scripts=scripts(happy("one"), happy("two"))

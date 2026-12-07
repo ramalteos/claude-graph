@@ -415,7 +415,8 @@ class Driver:
             lambda g: bool(graph.get_state(thread_config(g)).values) or branch_exists(repo, g),
         )
         ancestor = same_repo_base(record.tasks, task.id)
-        if ancestor:
+        # a merged ancestor's branch may be gone, and its change is on the default branch
+        if ancestor and record.task(ancestor).status != "done":
             base_ref = base_branch = record.task(ancestor).branch
         else:
             self.github.fetch(repo)
