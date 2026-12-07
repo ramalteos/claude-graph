@@ -425,6 +425,55 @@ def test_a_second_driver_is_refused(world):
     assert not pid_file.exists()
 
 
+def test_a_task_another_orchestrator_is_running_is_skipped(world, monkeypatch):
+    d, rec, runner, _ = world.make(task("t1"), task_scripts={"pm": [PM_FAIL]})
+    assert d.run(rec.slug) == EXIT_BLOCKED
+    gid = world.load(rec.slug).task("t1").graph_task
+    runner.scripts.update(happy("one"))
+    pid_file = world.state / "tasks" / f"{gid}.pid"
+    bounded(d, monkeypatch)
+    # a dashboard `run --resume` driving the same graph
+    alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "claude_graph"])
+    try:
+        pid_file.write_text(str(alive.pid))
+        assert d.run(rec.slug) == EXIT_BLOCKED
+        assert pid_file.read_text() == str(alive.pid)
+    finally:
+        alive.kill()
+        alive.wait()
+    assert runner.roles() == ["pm"]
+    assert any(f"t1 {gid}" in line and f"pid {alive.pid}" in line for line in world.said)
+    assert d.run(rec.slug) == EXIT_DONE  # the other orchestrator is gone
+    assert runner.roles()[1:] == ["pm", "architect", "coder", "qa", "reviewer"]
+    assert not pid_file.exists()
+
+
+def test_the_driver_holds_the_task_pid_file_so_run_resume_is_refused(world, monkeypatch):
+    from claude_graph import running
+    from claude_graph.ui.data import Store
+
+    monkeypatch.setattr(running, "is_orchestrator", lambda pid: True)
+    holders: list = []
+
+    class Watch(FakeGitHub):
+        def fetch(self, repo):  # before the task's first box: `git fetch` can take a while
+            holders.append(Store(world.state, None, "fake").pid(f"{rec.slug}-t1"))
+            super().fetch(repo)
+
+    class WatchBoxes(FakeRunner):
+        def run(self, **kw):
+            holders.append(Store(world.state, None, "fake").pid(kw["task_id"]))
+            return super().run(**kw)
+
+    d, rec, runner, _ = world.make(
+        task("t1"), task_scripts=happy("one"), runner_cls=WatchBoxes, github=Watch()
+    )
+    assert d.run(rec.slug) == EXIT_DONE
+    # `claude-graph run --resume` refuses while Store.pid names a live orchestrator
+    assert holders == [os.getpid()] * 6
+    assert not (world.state / "tasks" / f"{rec.slug}-t1.pid").exists()
+
+
 def test_resume_continues_an_interrupted_task(world):
     d, rec, runner, _ = world.make(task("t1"), task_scripts=happy("one"), runner_cls=InterruptAt)
     runner.stop_at = "qa"

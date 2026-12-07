@@ -421,10 +421,48 @@ class Driver:
 
         update_project(self.state, slug, change)
 
+    def _task_pid(self, gid: str) -> Path:
+        return self.state / "tasks" / f"{gid}.pid"
+
+    def _hold(self, gid: str, held: list[Path]) -> int | None:
+        """Claim the task's pid file, the one `claude-graph run` checks and writes, so a
+        `run --resume` of it is refused meanwhile. Returns the pid of another live orchestrator
+        holding it instead."""
+        pid_file = self._task_pid(gid)
+        holder = live_pid(pid_file)
+        if holder and holder != os.getpid():
+            return holder
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text(str(os.getpid()), encoding="utf-8")
+        held.append(pid_file)
+        return None
+
     def _run_task(self, slug: str, task_id: str, max_iterations: int | None = None) -> None:
-        """Start, continue or retry one task's graph and mirror it into the record."""
+        """Start, continue or retry one task's graph and mirror it into the record; skip it
+        while another orchestrator (a `run --resume`) drives that graph."""
         record = self._load(slug)
         task = record.task(task_id)
+        held: list[Path] = []
+        try:
+            holder = self._hold(task.graph_task, held) if task.graph_task else None
+            if holder:
+                self.say(f"{task_id} {task.graph_task}: skipped, already running (pid {holder})")
+                return
+            self._drive_task(slug, record, task, held, max_iterations)
+        finally:
+            for pid_file in held:
+                release_pid(pid_file)
+
+    def _drive_task(
+        self,
+        slug: str,
+        record: ProjectRecord,
+        task: TaskRecord,
+        held: list[Path],
+        max_iterations: int | None,
+    ) -> None:
+        """The task's graph run; a new graph's pid file joins `held`."""
+        task_id = task.id
         repo = self.repos_root / task.target_repo
         graph = build_graph(
             self.task_runner,
@@ -439,7 +477,7 @@ class Driver:
         snapshot = graph.get_state(thread_config(task.graph_task)) if task.graph_task else None
         state: TaskState | None = None
         if snapshot is None or not snapshot.values:
-            gid, state = self._start(record, task, repo, graph)
+            gid, state = self._start(record, task, repo, graph, held)
             cfg = thread_config(gid)
         else:
             cfg = thread_config(task.graph_task)
@@ -465,14 +503,19 @@ class Driver:
         self._mirror(slug, task_id, final.values, finished=not final.next)
 
     def _start(
-        self, record: ProjectRecord, task: TaskRecord, repo: Path, graph: Any
+        self, record: ProjectRecord, task: TaskRecord, repo: Path, graph: Any, held: list[Path]
     ) -> tuple[str, TaskState]:
         """The first state of a task's graph; marks the task in-progress."""
         gid = graph_id(
             record.slug,
             task.id,
-            lambda g: bool(graph.get_state(thread_config(g)).values) or branch_exists(repo, g),
+            lambda g: (
+                bool(graph.get_state(thread_config(g)).values)
+                or branch_exists(repo, g)
+                or bool(live_pid(self._task_pid(g)))
+            ),
         )
+        self._hold(gid, held)  # free: no live orchestrator holds it (above)
         ancestor = same_repo_base(record.tasks, task.id)
         # a merged ancestor's branch may be gone, and its change is on the default branch
         if ancestor and record.task(ancestor).status != "done":
