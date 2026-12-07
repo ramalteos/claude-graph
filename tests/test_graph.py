@@ -17,7 +17,15 @@ REDESIGN = result(report({"verdict": "redesign", "notes": "WRONG-PLACE"}))
 NO_BOTS = Settings(review_bots=())
 
 
-def run(scripts, max_iterations=3, settings=None, github=None, publish=False, review_dir=None):
+def run(
+    scripts,
+    max_iterations=3,
+    settings=None,
+    github=None,
+    publish=False,
+    review_dir=None,
+    **state,
+):
     runner = FakeRunner({"pm": [SPEC], **{k: list(v) for k, v in scripts.items()}})
     graph = build_graph(
         runner,
@@ -30,7 +38,12 @@ def run(scripts, max_iterations=3, settings=None, github=None, publish=False, re
     )
     final = graph.invoke(
         initial_state(
-            task_id="t1", request="REQ", repo="/r", max_iterations=max_iterations, publish=publish
+            task_id="t1",
+            request="REQ",
+            repo="/r",
+            max_iterations=max_iterations,
+            publish=publish,
+            **state,
         )
     )
     return final, runner
@@ -763,3 +776,41 @@ def test_an_unreadable_pr_is_a_note_not_a_failure():
     gh = FakeGitHub(fail_scan=True)
     final, _ = run(ONE_ROUND, settings=WITH_DAVE, github=gh, publish=True)
     assert final["status"] == "done" and "could not read the PR's reviews" in final["bot_review"]
+
+
+ALL_DONE = {"architect": [PLAN], "coder": [CODED], "qa": [QA_PASS], "reviewer": [APPROVE]}
+
+
+def test_pm_keeps_the_fixed_criteria_and_adds_its_own():
+    final, _ = run(ALL_DONE, fixed_criteria=["FIXED-1", "AC-ONE"])
+    assert final["acceptance_criteria"] == ["FIXED-1", "AC-ONE", "AC-TWO"]
+
+
+def test_pm_without_a_report_keeps_the_fixed_criteria():
+    final, _ = run({**ALL_DONE, "pm": [result("no json")]}, fixed_criteria=["FIXED-1"])
+    assert final["acceptance_criteria"] == ["FIXED-1"]
+
+
+def test_base_ref_reaches_every_box():
+    _, runner = run(ALL_DONE, base_ref="feat/dep")
+    assert {c["base"] for c in runner.calls} == {"feat/dep"}
+    _, runner = run(ALL_DONE)
+    assert {c["base"] for c in runner.calls} == {None}
+
+
+def test_publish_appends_depends_on():
+    from fake_github import FakeGitHub
+
+    gh = FakeGitHub()
+    run(
+        ALL_DONE,
+        github=gh,
+        publish=True,
+        depends_on_prs=["https://github.com/o/infra/pull/3"],
+    )
+    assert gh.bodies[0].endswith("## Depends on\n\n- https://github.com/o/infra/pull/3")
+
+
+def test_initial_state_without_project_fields_is_unchanged():
+    s = initial_state(task_id="t1", request="R", repo="/r")
+    assert not {"base_ref", "fixed_criteria", "depends_on_prs", "project", "panel_task"} & s.keys()

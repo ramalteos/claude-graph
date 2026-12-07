@@ -188,3 +188,16 @@ def test_every_role_signs_what_it_posts_on_github_as_login_dash_agent(role, agen
     from claude_graph.review import SIGN
 
     assert f"— <login>-{agent} {SIGN}" in system_prompt(role)
+
+
+def test_pm_prompt_marks_fixed_criteria():
+    text = user_prompt("pm", state(fixed_criteria=["A one", "B two"]))
+    assert "## Acceptance criteria fixed by the project plan\n1. A one\n2. B two" in text
+    assert "never drop" in text
+
+
+def test_coder_prompt_lists_depends_on():
+    url = "https://github.com/o/infra/pull/3"
+    text = user_prompt("coder", state(depends_on_prs=[url]))
+    assert url in text.split("## Depends on (other repos, not merged yet)")[1]
+    assert "do not copy their code" in text

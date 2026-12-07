@@ -49,6 +49,11 @@ class TaskState(TypedDict, total=False):
     bot_review: str  # what the review bots said after the last approval
     reviewed_at: str  # when the approving reviewer started; CodeRabbit is read from here on
     review_asks: list[dict]  # {"bot", "head", "at"}: every `@<bot> review` the host posted
+    base_ref: str  # what the runner cuts the worktree from; unset: the default branch
+    fixed_criteria: list[str]  # criteria the project plan fixed; pm keeps them
+    depends_on_prs: list[str]  # PRs in other repos this task builds against
+    project: str
+    panel_task: str
     force_review: bool  # --review: ask the bots again about an unchanged head
     ci_summary: str
     spec: str
@@ -73,8 +78,13 @@ def initial_state(
     max_iterations: int = DEFAULT_MAX_ITERATIONS,
     publish: bool = False,
     base_branch: str = "main",
+    base_ref: str = "",
+    fixed_criteria: list[str] | None = None,
+    depends_on_prs: list[str] | None = None,
+    project: str = "",
+    panel_task: str = "",
 ) -> TaskState:
-    return TaskState(
+    state = TaskState(
         task_id=task_id,
         request=request,
         repo=repo,
@@ -85,3 +95,13 @@ def initial_state(
         status="running",
         steps=[],
     )
+    # Set only when present: the snapshots of plain `run` tasks stay as they were.
+    optional = {
+        "base_ref": base_ref,
+        "fixed_criteria": fixed_criteria,
+        "depends_on_prs": depends_on_prs,
+        "project": project,
+        "panel_task": panel_task,
+    }
+    state.update({k: v for k, v in optional.items() if v})  # type: ignore[typeddict-item]
+    return state

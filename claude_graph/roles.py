@@ -56,6 +56,11 @@ def user_prompt(role: str, state: TaskState, slack_channel: str = "") -> str:
         state["request"],
     ]
     if role == "pm":
+        _section(
+            parts,
+            "Acceptance criteria fixed by the project plan",
+            _fixed_criteria(state.get("fixed_criteria")),
+        )
         return "\n".join(parts)
     _section(parts, "Spec (from the product manager)", state.get("spec"))
     _section(parts, "Acceptance criteria", _numbered(state.get("acceptance_criteria")))
@@ -67,6 +72,11 @@ def user_prompt(role: str, state: TaskState, slack_channel: str = "") -> str:
         return "\n".join(parts)
     _section(parts, "Plan (from the architect)", state.get("plan"))
     if role == "coder":
+        _section(
+            parts,
+            "Depends on (other repos, not merged yet)",
+            _depends_on(state.get("depends_on_prs")),
+        )
         _section(parts, "Previous QA report", state.get("qa_report"))
         _section(parts, "Previous review notes", state.get("review_notes"))
         if state.get("publish"):
@@ -142,6 +152,22 @@ def _reviewer_slack(state: TaskState, channel: str) -> str | None:
         "pull request body's `## What` bullets, nothing else: no greeting, no @mentions, "
         "no verdict text. Without a Slack tool, say so in your notes and continue."
     )
+
+
+def _fixed_criteria(items: list[str] | None) -> str | None:
+    if not items:
+        return None
+    return (
+        f"{_numbered(items)}\n"
+        "Keep every one of these in your report; you may add criteria, never drop or reword these."
+    )
+
+
+def _depends_on(urls: list[str] | None) -> str | None:
+    if not urls:
+        return None
+    lines = "\n".join(f"- {u}" for u in urls)
+    return f"{lines}\nBuild against the interface those PRs introduce; do not copy their code."
 
 
 def _numbered(items: list[str] | None) -> str | None:

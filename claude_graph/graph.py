@@ -181,6 +181,7 @@ class _Nodes:
             prompt=user_prompt(role, state, self.settings.slack_channel),
             model=self.settings.model(role),
             effort=self.settings.effort(role),
+            base=state.get("base_ref") or None,
         )
         return res, attempt
 
@@ -214,7 +215,9 @@ class _Nodes:
             update["status"] = "failed"
             return update
         update["spec"] = report.spec if report else res.result_text or ""
-        update["acceptance_criteria"] = report.acceptance_criteria if report else []
+        fixed = state.get("fixed_criteria") or []
+        own = report.acceptance_criteria if report else []
+        update["acceptance_criteria"] = fixed + [c for c in dict.fromkeys(own) if c not in fixed]
         if report and self.github is not None and res.branch:
             named = _branch_for(report.slug)
             if named and named != res.branch:
@@ -262,6 +265,9 @@ class _Nodes:
         repo, branch = Path(state["repo"]), state["branch"]
         title = state.get("pr_title") or state["request"].strip().splitlines()[0][:70]
         body = (state.get("pr_body") or state.get("spec", "")[:3000]).rstrip()
+        if state.get("depends_on_prs"):
+            urls = "\n".join(f"- {u}" for u in state["depends_on_prs"])
+            body = f"{body}\n\n## Depends on\n\n{urls}"
         try:
             self.github.push(repo, branch)
             pr = self.github.ensure_pr(
