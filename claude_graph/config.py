@@ -26,6 +26,7 @@ class Settings:
     # head, at most `review_asks` times per head.
     review_bots: tuple[str, ...] = ("alteos-dave-ai",)
     review_asks: int = 3
+    project_start: str = "straight"  # "gated": a new project's tasks wait for `promote`
 
     def model(self, role: str) -> str:
         return self.models.get(role, DEFAULT_MODELS[role])
@@ -66,7 +67,7 @@ def find_claude_box() -> Path | None:
 def load_settings(repo: Path) -> Settings:
     """`<repo>/claude-graph.toml`, else `~/.config/claude-graph/config.toml`, else defaults.
     Shape: `[models] coder = "sonnet"`, `[efforts] qa = "low"`, `[slack] channel = "..."`,
-    `[review] bots = ["alteos-dave-ai"]`, `asks = 3`.
+    `[review] bots = ["alteos-dave-ai"]`, `asks = 3`, `[project] start = "gated"`.
     """
     for path in (repo / "claude-graph.toml", Path.home() / ".config/claude-graph/config.toml"):
         if path.is_file():
@@ -87,5 +88,8 @@ def load_settings(repo: Path) -> Settings:
                 review_asks=asks
                 if isinstance(asks, int) and 1 <= asks <= 10
                 else Settings.review_asks,
+                project_start="gated"
+                if data.get("project", {}).get("start") == "gated"
+                else "straight",
             )
     return Settings()

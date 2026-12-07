@@ -162,6 +162,47 @@ started before the pull-request flow existed gets it on resume (`--no-publish` t
 local); `--resume … --publish` turns it on for a task started with `--no-publish`. Either
 way the resumed task goes through the publish step before QA runs again.
 
+## Projects
+
+`claude-graph do "<request>"` plans a request into tasks across the repos under
+`$CLAUDE_GRAPH_ROOT` (default `~/Documents/GitHub`), then builds them one at a time, each
+through the same graph as `run`, always publishing a draft pull request. Nothing is merged.
+
+```sh
+claude-graph do "add a health route to the api and a probe to infra"
+claude-graph do --resume --project health      # continue; --max-iterations N, --gated/--no-gated
+claude-graph answer --project health           # answer the open questions
+claude-graph promote health/t1                 # let a draft task of a gated project start
+claude-graph status health                     # one line per task; merged pull requests count as done
+```
+
+`--project` may be omitted when exactly one project is active. A gated project (`--gated`, or
+`[project] start = "gated"` in the config) leaves every task a draft until `promote`; a straight
+project promotes a task as soon as its questions are answered. `--resume` keeps the saved
+choice unless `--gated` or `--no-gated` is given.
+
+**Exit codes.** `do` returns 0 when every task is in review or done, 1 when a task is blocked
+or a plan fails, 2 when a task waits for an answer, 3 when a gated task waits for promotion,
+130 on Ctrl-C. A usage error also returns 2, so read the message.
+
+**Panel.** The project record in the state directory is the truth; the panel mirrors it as OKF
+v0.3 documents (`projects/<slug>/`, one per task, plus `objectives/`) in `--panel`
+(`$CLAUDE_GRAPH_PANEL`, default `~/Documents/claude-graph-panel`). It lives outside
+`~/Documents/GitHub` because the sandbox mounts that root; only the host writes the panel, and
+`do` refuses a panel inside the sandbox root.
+
+**Questions.** The planner gives a task questions it cannot settle. Each is answered on its own
+task, with `claude-graph answer`, in the dashboard (`claude-graph ui --actions`), or right after
+planning when `do` runs in a terminal. A fold step takes the answers into the plan before the
+task starts.
+
+**Stacking and `## Depends on`.** A task that depends on another task in the same repo is
+built on that task's branch and its pull request targets that branch. A dependency in another
+repo only orders the tasks, and its pull request is linked from the dependent's.
+
+**Known limit.** When a stacked dependency gets new commits after its dependent started,
+nothing rebases the dependent. That stays manual, for example with `gh stack`.
+
 ## Panel documents
 
 Project, task and objective documents follow [OKF v0.3](https://github.com/open-knowledge-format/open-knowledge-format),
@@ -282,6 +323,8 @@ coder = "sonnet"      # override per role
 qa = "low"            # default for every role: xhigh
 [slack]
 channel = "pull-request-review"   # the reviewer announces an approved PR here
+[project]
+start = "gated"       # `do` projects wait for `promote`; default: straight
 ```
 
 Defaults: every role on `opus` at effort `xhigh`. Values are Claude Code `--model` /

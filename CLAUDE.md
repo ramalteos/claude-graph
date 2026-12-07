@@ -9,10 +9,11 @@ submodule). The orchestrator is Python; the engine side is bash in the sandbox r
 - **Python never sees a container path and never talks to the container engine.** The
   runner owns worktrees, mounts and the engine; `claude_graph/boxes.py` owns the
   subprocess and the log. Anything engine-specific belongs in the sandbox repo.
-- **A role is a `.md` under `claude_graph/roles/` plus one node in `graph.py`.** Reports are
-  the last fenced `json` block of the box's final `result` text, validated strictly
-  (`reports.py`); an unparseable report takes the conservative branch (qa fail, reviewer
-  `changes`).
+- **A role is a `.md` under `claude_graph/roles/`.** Graph roles (pm, architect, coder, qa,
+  reviewer) have a node in `graph.py`; project roles (planner, fold) run from
+  `claude_graph/project/planner.py` with no worktree. Reports are the last fenced `json`
+  block of the box's final `result` text, validated strictly (`reports.py`); an unparseable
+  report takes the conservative branch (qa fail, reviewer `changes`).
 - **The dashboard reads files, it never recomputes state.** `tasks/<id>.json` is rewritten
   atomically after every node; `logs/<id>/<nn>-<role>.meta.json` is the per-box record.
   A record left open by a dead orchestrator is stale, not running.
@@ -32,6 +33,9 @@ submodule). The orchestrator is Python; the engine side is bash in the sandbox r
 - **Panel documents follow OKF v0.3**, read and written only through `claude_graph/okf.py` (a
   port of claude-box's `harness/okf.py`, same test cases): `status` is lifecycle, derived from the
   board column `x-workflow`; `generated` records who made the content.
+- **The panel lives outside the runner's root, and only the host writes it** (atomically, OKF
+  v0.3 through `okf.py`). The project record in the state dir is the truth; the panel mirrors
+  it, and a panel edit is never read back as state.
 - **Boxes carry the host's enabled plugins** (`CLAUDE_BOX_SEED_PLUGINS=host` in the runner
   env, overridable); plugin OAuth tokens stay on the host.
 - Docs and commands say "sandbox" / "runner"; the engine-side project name stays in code

@@ -7,21 +7,38 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from claude_graph.boxes import ClaudeBoxRunner
+from claude_graph.boxes import ClaudeBoxRunner, supports_base
 from claude_graph.config import DEFAULT_ENGINE, find_claude_box, load_settings, state_dir
-from claude_graph.github import GhGitHub
+from claude_graph.github import GhGitHub, PublishError
 from claude_graph.graph import build_graph
+from claude_graph.project.driver import Driver, DriverBusy
+from claude_graph.project.driver import summary as project_summary
+from claude_graph.project.panel import (
+    AnswerError,
+    PanelError,
+    PromoteError,
+    answer_question,
+    default_panel,
+    ensure_panel,
+    promote_task,
+    repos_root,
+)
+from claude_graph.project.plan import PROJECT_SLUG
+from claude_graph.project.planner import PlanError, list_repos
+from claude_graph.project.record import list_records, load_record, pid_path, unanswered
 from claude_graph.running import RunError as CliError
 from claude_graph.running import branch_exists as _branch_exists
 from claude_graph.running import drive as _drive
 from claude_graph.running import free_id as _free_id
 from claude_graph.running import interrupt_on_signals as _interrupt_on_signals  # noqa: F401
 from claude_graph.running import last_node as _last_node
+from claude_graph.running import live_pid
 from claude_graph.running import make_slug as _slug
 from claude_graph.running import release_pid as _release_pid  # noqa: F401
 from claude_graph.running import reopen as _reopen
@@ -106,8 +123,39 @@ def parser() -> argparse.ArgumentParser:
     )
     run.set_defaults(func=cmd_run)
 
-    status = sub.add_parser("status", help="final/last state of a task")
-    status.add_argument("task_id")
+    do = sub.add_parser("do", help="plan a request into tasks and build them, one by one")
+    do.add_argument("words", nargs="*", metavar="request", help="what you want; omit with --resume")
+    do.add_argument("--resume", action="store_true", help="continue a project")
+    do.add_argument("--project", metavar="SLUG", help="with --resume: which project")
+    do.add_argument("--panel", type=Path, help="where the panel lives (default: ~/Documents/...)")
+    do.add_argument(
+        "--gated",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="tasks wait for `claude-graph promote`; with --resume, overrides the saved choice",
+    )
+    do.add_argument(
+        "--max-iterations",
+        type=_cap,
+        help=f"coder runs per task, 1-20 (default {DEFAULT_MAX_ITERATIONS})",
+    )
+    do.add_argument("--engine", default=DEFAULT_ENGINE, choices=ENGINES, help="default: container")
+    do.add_argument("--runner", type=Path, help="path to the box runner (abox)")
+    do.add_argument("--timeout", type=int, default=3600, help="seconds per box")
+    do.add_argument("--ci-timeout", type=int, default=900, help="seconds to wait for checks")
+    do.add_argument("--bot-timeout", type=int, default=900, help="seconds to wait for review bots")
+    do.set_defaults(func=cmd_do)
+
+    answer = sub.add_parser("answer", help="answer a project's open questions")
+    answer.add_argument("--project", metavar="SLUG")
+    answer.set_defaults(func=cmd_answer)
+
+    promote = sub.add_parser("promote", help="let a gated project's draft task be built")
+    promote.add_argument("task", metavar="SLUG/TASK")
+    promote.set_defaults(func=cmd_promote)
+
+    status = sub.add_parser("status", help="final/last state of a task or a project")
+    status.add_argument("task_id", metavar="task_or_project")
     status.set_defaults(func=cmd_status)
 
     ui = sub.add_parser("ui", help="dashboard on localhost: tasks, steps, live box logs")
@@ -289,6 +337,174 @@ def _say(text: str) -> None:
         pass
 
 
+# --- projects ----------------------------------------------------------------------------
+
+
+def _resume_hint(slug: str) -> str:
+    return f"claude-graph do --resume --project {slug}"
+
+
+def _pick_project(args: argparse.Namespace) -> str:
+    """`--project`, else the only active project."""
+    root = state_dir()
+    if args.project:
+        if not PROJECT_SLUG.match(args.project) or load_record(root, args.project) is None:
+            raise CliError(f"no such project: {args.project}")
+        return args.project
+    active = [r.slug for r in list_records(root) if r.status == "active"]
+    if len(active) == 1:
+        return active[0]
+    if not active:
+        raise CliError("no active project; start one with: claude-graph do <request>")
+    raise CliError(f"several active projects ({', '.join(active)}); pick one with --project")
+
+
+def _drafts_with_questions(slug: str) -> bool:
+    record = load_record(state_dir(), slug)
+    return bool(record) and any(
+        t.status == "draft" and unanswered(t)
+        for t in record.tasks  # type: ignore[union-attr]
+    )
+
+
+def _answer_interactively(state: Path, slug: str, ask: Callable[[str], str] | None = None) -> int:
+    """Ask each open question of a draft task; an empty line skips it. Returns how many were
+    answered."""
+    ask = ask or input  # looked up per call, so a replaced `input` is honoured
+    record = load_record(state, slug)
+    answered = 0
+    for task in record.tasks if record else []:
+        if task.status != "draft":
+            continue
+        for n, question in unanswered(task):
+            while True:
+                print(f"{task.id} {task.title}: {question}")
+                try:
+                    text = ask("> ").strip()
+                except EOFError:
+                    return answered
+                if not text:
+                    break
+                try:
+                    answer_question(state, slug, task.id, n, question, text)
+                except AnswerError as e:
+                    print(e)
+                    continue
+                answered += 1
+                break
+    return answered
+
+
+def _find_runner(args: argparse.Namespace) -> Path:
+    claude_box = args.runner or find_claude_box()
+    if claude_box is None or not claude_box.is_file():
+        raise CliError("runner not found; put abox on PATH or pass --runner <path>")
+    if not os.access(claude_box, os.X_OK):
+        raise CliError(f"runner is not executable: {claude_box}   (chmod +x it)")
+    return claude_box.resolve()
+
+
+def cmd_do(args: argparse.Namespace) -> int:
+    request = " ".join(args.words)
+    if args.resume and request:
+        raise CliError("--resume takes no request; use --project to pick the project")
+    if not args.resume and not request:
+        raise CliError("a request is required (or --resume)")
+    if args.project and not args.resume:
+        raise CliError("--project goes with --resume")
+    claude_box = _find_runner(args)
+    if not supports_base(claude_box, args.engine):
+        raise CliError(
+            "the runner lacks headless --base; update the sandbox (claude-box) and try again"
+        )
+    repos = repos_root()
+    if not repos.is_dir() or not list_repos(repos):
+        raise CliError(f"no git repos under {repos}")
+    panel = None
+    if not args.resume:
+        try:
+            panel = ensure_panel(args.panel or default_panel())
+        except PanelError as e:
+            raise CliError(str(e)) from None
+    root = state_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    slug = _pick_project(args) if args.resume else None
+
+    def runner(log_dir: Path) -> ClaudeBoxRunner:
+        return ClaudeBoxRunner(
+            claude_box=claude_box, engine=args.engine, log_dir=log_dir, timeout_s=args.timeout
+        )
+
+    with SqliteSaver.from_conn_string(str(root / "checkpoints.sqlite")) as saver:
+        driver = Driver(
+            state=root,
+            planner_runner=runner(root / "projects" / "logs"),
+            task_runner=runner(root / "logs"),
+            github=GhGitHub(),
+            checkpointer=saver,
+            settings_for=load_settings,
+            repos_root=repos,
+            ci_timeout_s=args.ci_timeout,
+            bot_timeout_s=args.bot_timeout,
+        )
+        try:
+            if slug is None:
+                gated = (
+                    args.gated
+                    if args.gated is not None
+                    else load_settings(repos).project_start == "gated"
+                )
+                record = driver.create(request, panel, gated, args.max_iterations)  # type: ignore[arg-type]
+                slug = record.slug
+                print(f"project {slug}; panel: {record.panel}")
+                if sys.stdin.isatty() and _drafts_with_questions(slug):
+                    print("Answer the open questions now? [Y/n]", end=" ", flush=True)
+                    if input().strip().lower() in ("", "y", "yes"):
+                        _answer_interactively(root, slug)
+                return driver.run(slug)
+            return driver.run(slug, max_iterations=args.max_iterations, gated=args.gated)
+        except PlanError as e:
+            print(f"claude-graph: {e}", file=sys.stderr)
+            return 1
+        except PublishError as e:
+            print(
+                f"claude-graph: {e}; fix the cause and run: {_resume_hint(slug or '<project>')}",
+                file=sys.stderr,
+            )
+            return 1
+        except DriverBusy as e:
+            raise CliError(str(e)) from None
+        except KeyboardInterrupt:
+            _say(
+                f"\ninterrupted; continue later with: {_resume_hint(slug)}"
+                if slug
+                else "\ninterrupted; nothing was saved"
+            )
+            return 130
+
+
+def cmd_answer(args: argparse.Namespace) -> int:
+    slug = _pick_project(args)
+    if not _drafts_with_questions(slug):
+        print("nothing to answer")
+        return 0
+    if _answer_interactively(state_dir(), slug) and not live_pid(pid_path(state_dir(), slug)):
+        print(f"fold and continue: {_resume_hint(slug)}")
+    return 0
+
+
+def cmd_promote(args: argparse.Namespace) -> int:
+    slug, _, task_id = args.task.partition("/")
+    if not slug or not task_id:
+        raise CliError("promote takes <project>/<task>, for example: health/t1")
+    try:
+        promote_task(state_dir(), slug, task_id)
+    except PromoteError as e:
+        raise CliError(str(e)) from None
+    print(f"{slug}/{task_id} is ready; continue: {_resume_hint(slug)}")
+    return 0
+
+
 def cmd_ui(args: argparse.Namespace) -> int:
     claude_box = args.runner or find_claude_box()
     ctx = UiContext(
@@ -319,11 +535,31 @@ def cmd_setup(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    path = state_dir() / "tasks" / f"{args.task_id}.json"
-    if not path.is_file():
-        raise CliError(f"no finished task {args.task_id} (still running? see `logs`)")
-    print(summary(json.loads(path.read_text(encoding="utf-8"))))
-    return 0
+    root = state_dir()
+    path = root / "tasks" / f"{args.task_id}.json"
+    if path.is_file():
+        print(summary(json.loads(path.read_text(encoding="utf-8"))))
+        return 0
+    if PROJECT_SLUG.match(args.task_id) and load_record(root, args.task_id):
+        # check_merged reads only the record and the PR states: no runner, no checkpoints
+        reader = Driver(
+            state=root,
+            planner_runner=None,  # type: ignore[arg-type]
+            task_runner=None,  # type: ignore[arg-type]
+            github=GhGitHub(),
+            checkpointer=None,
+            settings_for=load_settings,
+            repos_root=repos_root(),
+        )
+        try:
+            reader.check_merged(args.task_id)
+        except PublishError:
+            pass
+        record = load_record(root, args.task_id)
+        if record:
+            print(project_summary(record))
+            return 0
+    raise CliError(f"no finished task {args.task_id} (still running? see `logs`)")
 
 
 def cmd_logs(args: argparse.Namespace) -> int:

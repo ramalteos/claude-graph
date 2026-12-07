@@ -2,7 +2,7 @@ import os
 import stat
 from pathlib import Path
 
-from claude_graph.config import find_claude_box
+from claude_graph.config import find_claude_box, load_settings
 
 
 def executable(path: Path) -> Path:
@@ -57,3 +57,12 @@ def test_review_bots_and_asks_come_from_the_repo_toml(tmp_path):
     s = load_settings(tmp_path)
     assert s.review_bots == () and s.review_asks == Settings.review_asks
     assert load_settings(tmp_path / "nowhere").review_bots == ("alteos-dave-ai",)
+
+
+def test_project_start_setting(tmp_path):
+    (tmp_path / "claude-graph.toml").write_text('[project]\nstart = "gated"\n')
+    assert load_settings(tmp_path).project_start == "gated"
+    (tmp_path / "claude-graph.toml").write_text('[project]\nstart = "whenever"\n')
+    assert load_settings(tmp_path).project_start == "straight"
+    (tmp_path / "claude-graph.toml").write_text("")
+    assert load_settings(tmp_path).project_start == "straight"
