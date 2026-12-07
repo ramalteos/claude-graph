@@ -1,0 +1,494 @@
+"""The project driver: build a planned project's tasks one at a time, in dependency order.
+
+Each task runs through the unchanged per-task graph. After every node the driver mirrors the
+task's graph state into the project record and its panel document. Nothing is ever merged.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from claude_graph.boxes import BoxRunner
+from claude_graph.config import Settings
+from claude_graph.github import GitHub, PublishError
+from claude_graph.graph import build_graph
+from claude_graph.project.panel import ensure_panel, render_project, update_project
+from claude_graph.project.plan import (
+    ancestors,
+    project_slug,
+    records_from_report,
+    same_repo_base,
+    topo_order,
+)
+from claude_graph.project.planner import list_repos, plan_project
+from claude_graph.project.record import (
+    FINISHED,
+    SATISFIED,
+    Objective,
+    ProjectRecord,
+    TaskRecord,
+    load_record,
+    pid_path,
+    project_lock,
+    record_path,
+    save_record,
+    unanswered,
+)
+from claude_graph.running import (
+    RunError,
+    branch_exists,
+    drive,
+    free_id,
+    live_pid,
+    make_slug,
+    release_pid,
+    reopen,
+    thread_config,
+)
+from claude_graph.state import DEFAULT_MAX_ITERATIONS, MAX_TASK_ID, TaskState, initial_state
+
+EXIT_DONE, EXIT_BLOCKED, EXIT_ANSWERS, EXIT_GATED = 0, 1, 2, 3
+MAX_REASON = 200
+PROJECT_SLUG_MAX = 40  # what plan.PROJECT_SLUG allows
+
+
+class DriverBusy(Exception):
+    pass
+
+
+def _stderr(line: str) -> None:
+    print(line, file=sys.stderr)
+
+
+def _now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# --- pure helpers ----------------------------------------------------------------------
+
+
+def graph_id(slug: str, task_id: str, taken: Callable[[str], bool]) -> str:
+    """`<slug>-<task id>`, the slug cut so the id fits MAX_TASK_ID even with a `-NN` suffix."""
+    head = slug[: MAX_TASK_ID - len(task_id) - 1 - 3].rstrip("-")
+    return free_id(f"{head}-{task_id}", taken)
+
+
+def _first_line(text: str | None) -> str:
+    lines = (text or "").strip().splitlines()
+    return lines[0].strip() if lines else ""
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def blocked_reason(values: TaskState) -> str:
+    """Why a failed or exhausted graph stopped, in one line of at most MAX_REASON chars."""
+    steps = values.get("steps") or []
+    role = steps[-1]["role"] if steps else "pm"
+    code = steps[-1]["exit_code"] if steps else 0
+    if values.get("status") == "exhausted":
+        cap = values.get("max_iterations", 0)
+        notes = values.get("qa_report") if role == "qa" else None
+        notes = notes or values.get("review_notes") or values.get("qa_report")
+        hint = f"; resume with --max-iterations > {cap}"
+        head = f"used its {cap} coder runs; last {role}: {_first_line(notes)}"
+        return _clip(head, MAX_REASON - len(hint)) + hint
+    # a box that failed after an earlier publish error is the box's failure, not publish's
+    if values.get("ci_status") == "error" and code == 0:
+        return _clip(f"publish failed: {_first_line(values.get('ci_summary'))}", MAX_REASON)
+    task_id = values.get("task_id", "")
+    return _clip(
+        f"{role} box failed (exit {code}); see: claude-graph logs {task_id} {role}", MAX_REASON
+    )
+
+
+def _board_status(graph_status: str, finished: bool) -> str:
+    """The panel column for a graph status. `done` is final only once the graph has ended:
+    the bots step after the reviewer can still send the task back to the coder."""
+    if graph_status in ("failed", "exhausted"):
+        return "blocked"
+    if graph_status == "done" and finished:
+        return "in-review"
+    return "in-progress"
+
+
+def _waiting_on(record: ProjectRecord, task: TaskRecord) -> list[str]:
+    return [d for d in task.depends_on if record.task(d).status not in SATISFIED]
+
+
+def _promotable(record: ProjectRecord, task: TaskRecord) -> bool:
+    """A draft with a repo, no open question of its own and none up its dependency chain."""
+    if task.status != "draft" or not task.target_repo or unanswered(task):
+        return False
+    return not any(
+        unanswered(record.task(a))
+        for a in ancestors(record.tasks, task.id)
+        if record.task(a).status != "cancelled"
+    )
+
+
+def _runnable(
+    record: ProjectRecord, task: TaskRecord, tried: set[str], reopen_exhausted: bool
+) -> bool:
+    """Whether this run should build (or continue, or retry) the task now. A task that already
+    ran in this run is not runnable again: a failure would otherwise loop forever."""
+    if task.id in tried:
+        return False
+    retry = task.status == "blocked" and (
+        task.graph_status == "failed" or (task.graph_status == "exhausted" and reopen_exhausted)
+    )
+    if task.status not in ("ready", "in-progress") and not retry:
+        return False
+    return not _waiting_on(record, task)
+
+
+def _pick(record: ProjectRecord, tried: set[str], reopen_exhausted: bool) -> TaskRecord | None:
+    for task_id in topo_order(record.tasks):
+        task = record.task(task_id)
+        if _runnable(record, task, tried, reopen_exhausted):
+            return task
+    return None
+
+
+def _waits_promotion(record: ProjectRecord, task: TaskRecord) -> bool:
+    return record.gated and task.status == "draft" and not unanswered(task)
+
+
+def _exit_code(record: ProjectRecord) -> int:
+    if all(t.status in FINISHED for t in record.tasks):
+        return EXIT_DONE
+    if any(t.status == "blocked" for t in record.tasks):
+        return EXIT_BLOCKED
+    if any(_waits_promotion(record, t) for t in record.tasks):
+        return EXIT_GATED
+    return EXIT_ANSWERS
+
+
+def _task_line(record: ProjectRecord, task: TaskRecord) -> str:
+    detail = ""
+    if task.status in ("in-review", "done"):
+        detail = task.pr_url
+    elif task.status == "blocked":
+        detail = task.blocked_reason
+    elif _waits_promotion(record, task):
+        detail = "waiting for promotion"
+    elif task.status in ("ready", "draft") and _waiting_on(record, task):
+        detail = f"waiting on {', '.join(_waiting_on(record, task))}"
+    line = f"{task.id} {task.status}"
+    return f"{line}: {detail}" if detail else line
+
+
+def summary(record: ProjectRecord) -> str:
+    """One line per task, its open questions under it, and how to answer them."""
+    lines = [f"project {record.slug}: {record.title} ({record.status})"]
+    asking = False
+    for task in record.tasks:
+        lines.append(_task_line(record, task))
+        if task.status == "draft":
+            questions = unanswered(task)
+            asking = asking or bool(questions)
+            lines += [f"  {q}" for _, q in questions]
+    if asking:
+        lines.append(
+            f"answer with: claude-graph answer --project {record.slug}, "
+            "or in the dashboard (claude-graph ui --actions)"
+        )
+    return "\n".join(lines)
+
+
+# --- the driver ------------------------------------------------------------------------
+
+
+@dataclass
+class Driver:
+    state: Path
+    planner_runner: BoxRunner
+    task_runner: BoxRunner
+    github: GitHub
+    checkpointer: Any
+    settings_for: Callable[[Path], Settings]
+    repos_root: Path
+    ci_timeout_s: int = 900
+    bot_timeout_s: int = 900
+    say: Callable[[str], None] = _stderr
+    review_dir: Path | None = None
+    review_poll_s: float = 30
+
+    def create(
+        self, request: str, panel: Path, gated: bool, max_iterations: int | None
+    ) -> ProjectRecord:
+        """Plan the request and save it as a project, every task `draft`. A PlanError leaves
+        nothing behind."""
+        now = datetime.now(UTC)
+        report = plan_project(
+            self.planner_runner,
+            self.settings_for(self.repos_root),
+            request=request,
+            repos=list_repos(self.repos_root),
+            root=self.repos_root,
+            today=now.date().isoformat(),
+            log_id=make_slug(request)[:20] + "-" + now.strftime("%m%d%H%M%S"),
+        )
+        panel = ensure_panel(panel)
+
+        def taken(slug: str) -> bool:
+            return record_path(self.state, slug).exists() or (panel / "projects" / slug).exists()
+
+        base = project_slug(report.project.slug, report.project.title)
+        if taken(base):  # leave room for `-NN`, so the slug stays a valid PROJECT_SLUG
+            base = base[: PROJECT_SLUG_MAX - 3].rstrip("-")
+        slug = free_id(base, taken)
+        stamp = _now()
+        obj = report.objective
+        record = ProjectRecord(
+            slug=slug,
+            title=report.project.title,
+            description=report.project.description,
+            context=report.project.context,
+            request=request,
+            objective=Objective(
+                goal=obj.goal,
+                why_now=obj.why_now,
+                done_when=list(obj.done_when),
+                not_doing=list(obj.not_doing),
+            ),
+            tasks=records_from_report(report),
+            panel=str(panel),
+            gated=gated,
+            max_iterations=max_iterations,
+            created=stamp,
+            updated=stamp,
+        )
+        with project_lock(self.state, slug):
+            save_record(self.state, record)
+            render_project(record)
+        return record
+
+    def run(self, slug: str, max_iterations: int | None = None, gated: bool | None = None) -> int:
+        """Build every runnable task, then print the summary and return the exit code."""
+        self._load(slug)
+        pid_file = pid_path(self.state, slug)
+        self._claim(slug, pid_file)
+        try:
+            if max_iterations is not None or gated is not None:
+                update_project(self.state, slug, _overrides(max_iterations, gated))
+            try:
+                self.check_merged(slug)
+            except PublishError as e:
+                self.say(f"could not check merged pull requests: {e}")
+            tried: set[str] = set()
+            while True:
+                self._promote(slug)
+                task = _pick(self._load(slug), tried, max_iterations is not None)
+                if task is None:
+                    release_pid(pid_file)
+                    break
+                self._run_task(slug, task.id, max_iterations)
+                tried.add(task.id)
+            record = self._load(slug)
+            print(summary(record))
+            return _exit_code(record)
+        finally:
+            release_pid(pid_file)
+
+    def check_merged(self, slug: str) -> None:
+        """An in-review task whose PR merged is done; with every task done or cancelled, so is
+        the project."""
+        record = self._load(slug)
+        merged = {
+            t.id: t.pr_number
+            for t in record.tasks
+            if t.status == "in-review"
+            and t.pr_number
+            and self.github.pr_state(self.repos_root / t.target_repo, t.pr_number) == "MERGED"
+        }
+        if not merged and (record.status == "done" or not _all_closed(record)):
+            return
+
+        def change(rec: ProjectRecord) -> None:
+            for task_id, number in merged.items():
+                task = rec.task(task_id)
+                if task.status == "in-review" and task.pr_number == number:
+                    task.status = "done"
+            if _all_closed(rec):
+                rec.status = "done"
+
+        update_project(self.state, slug, change)
+
+    # --- internals ---------------------------------------------------------------------
+
+    def _load(self, slug: str) -> ProjectRecord:
+        record = load_record(self.state, slug)
+        if record is None:
+            raise KeyError(slug)
+        return record
+
+    def _claim(self, slug: str, pid_file: Path) -> None:
+        """Write our pid, refusing while another driver of this project is alive. Under the
+        project lock, so two drivers never both take over the same stale pid file."""
+        with project_lock(self.state, slug):
+            for attempt in (1, 2):
+                holder = live_pid(pid_file)
+                if holder:
+                    raise DriverBusy(f"project {slug} already has a running driver (pid {holder})")
+                try:
+                    fd = os.open(pid_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                except FileExistsError:
+                    if attempt == 2:
+                        raise DriverBusy(f"project {slug}: could not claim {pid_file}") from None
+                    pid_file.unlink(missing_ok=True)  # stale: its driver is gone
+                    continue
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(str(os.getpid()))
+                return
+
+    def _promote(self, slug: str) -> None:
+        """Straight mode: every fully answered draft becomes ready."""
+        record = self._load(slug)
+        if record.gated or not any(_promotable(record, t) for t in record.tasks):
+            return
+
+        def change(rec: ProjectRecord) -> None:
+            ready = [t for t in rec.tasks if not rec.gated and _promotable(rec, t)]
+            for task in ready:
+                task.status = "ready"
+
+        update_project(self.state, slug, change)
+
+    def _run_task(self, slug: str, task_id: str, max_iterations: int | None = None) -> None:
+        """Start, continue or retry one task's graph and mirror it into the record."""
+        record = self._load(slug)
+        task = record.task(task_id)
+        repo = self.repos_root / task.target_repo
+        graph = build_graph(
+            self.task_runner,
+            self.settings_for(repo),
+            checkpointer=self.checkpointer,
+            github=self.github,
+            ci_timeout_s=self.ci_timeout_s,
+            bot_timeout_s=self.bot_timeout_s,
+            review_dir=self.review_dir or self.state / "review-limits",
+            review_poll_s=self.review_poll_s,
+        )
+        snapshot = graph.get_state(thread_config(task.graph_task)) if task.graph_task else None
+        state: TaskState | None = None
+        if snapshot is None or not snapshot.values:
+            gid, state = self._start(record, task, repo, graph)
+            cfg = thread_config(gid)
+        else:
+            cfg = thread_config(task.graph_task)
+            values = snapshot.values
+            status = values["status"]
+            if snapshot.next:
+                self.say(f"{task_id} {task.graph_task}: resuming at {', '.join(snapshot.next)}")
+            elif status == "failed":
+                reopen(graph, cfg, values, max_iterations)
+                self.say(f"{task_id} {task.graph_task}: retrying")
+            elif status == "exhausted":
+                try:  # refused unless this run raised the cap
+                    reopen(graph, cfg, values, max_iterations)
+                except RunError:
+                    self._exhausted(slug, task_id, values["max_iterations"])
+                    return
+                self.say(f"{task_id} {task.graph_task}: reopened with {max_iterations} coder runs")
+            else:  # done: the graph ended after its last write here
+                self._mirror(slug, task_id, values, finished=True)
+                return
+        drive(graph, state, cfg, self.state, on_values=lambda v: self._mirror(slug, task_id, v))
+        final = graph.get_state(cfg)
+        self._mirror(slug, task_id, final.values, finished=not final.next)
+
+    def _start(
+        self, record: ProjectRecord, task: TaskRecord, repo: Path, graph: Any
+    ) -> tuple[str, TaskState]:
+        """The first state of a task's graph; marks the task in-progress."""
+        gid = graph_id(
+            record.slug,
+            task.id,
+            lambda g: bool(graph.get_state(thread_config(g)).values) or branch_exists(repo, g),
+        )
+        ancestor = same_repo_base(record.tasks, task.id)
+        if ancestor:
+            base_ref = base_branch = record.task(ancestor).branch
+        else:
+            self.github.fetch(repo)
+            base_branch = self.github.default_branch(repo)
+            base_ref = f"origin/{base_branch}"
+        depends_on_prs = [
+            dep.pr_url
+            for dep in (record.task(d) for d in task.depends_on)
+            if dep.target_repo != task.target_repo and dep.pr_url
+        ]
+        state = initial_state(
+            task_id=gid,
+            request=(
+                f"{task.title}\n\n{task.context}\n\n"
+                f"Task {task.id} of project {record.title} ({record.slug})."
+            ),
+            repo=str(repo),
+            max_iterations=record.max_iterations or DEFAULT_MAX_ITERATIONS,
+            publish=True,
+            base_branch=base_branch,
+            base_ref=base_ref,
+            fixed_criteria=task.acceptance_criteria,
+            depends_on_prs=depends_on_prs,
+            project=record.slug,
+            panel_task=f"/projects/{record.slug}/tasks/{task.id}.md",
+        )
+
+        def change(rec: ProjectRecord) -> None:
+            t = rec.task(task.id)
+            t.status, t.graph_task, t.graph_status = "in-progress", gid, "running"
+            t.blocked_reason = ""
+
+        update_project(self.state, record.slug, change)
+        self.say(f"{task.id} {gid}: building in {task.target_repo} on {base_ref}")
+        return gid, state
+
+    def _mirror(self, slug: str, task_id: str, values: TaskState, finished: bool = False) -> None:
+        """Copy the graph's state onto the task: column, branch, PR and why it stopped."""
+        graph_status = values.get("status", "running")
+        board = _board_status(graph_status, finished)
+        reason = blocked_reason(values) if board == "blocked" else ""
+
+        def change(rec: ProjectRecord) -> None:
+            task = rec.task(task_id)
+            for key in ("branch", "pr_url", "pr_number"):
+                if values.get(key):
+                    setattr(task, key, values[key])
+            task.graph_status = graph_status
+            task.status = board
+            task.blocked_reason = reason
+            if board == "in-review":
+                task.result = f"PR {values.get('pr_url', '')}, approved by the reviewer"
+
+        update_project(self.state, slug, change)
+
+    def _exhausted(self, slug: str, task_id: str, cap: int) -> None:
+        def change(rec: ProjectRecord) -> None:
+            task = rec.task(task_id)
+            task.status, task.graph_status = "blocked", "exhausted"
+            task.blocked_reason = f"used its {cap} coder runs; resume with --max-iterations > {cap}"
+
+        update_project(self.state, slug, change)
+
+
+def _all_closed(record: ProjectRecord) -> bool:
+    return all(t.status in ("done", "cancelled") for t in record.tasks)
+
+
+def _overrides(max_iterations: int | None, gated: bool | None) -> Callable[[ProjectRecord], None]:
+    def change(record: ProjectRecord) -> None:
+        if max_iterations is not None:
+            record.max_iterations = max_iterations
+        if gated is not None:
+            record.gated = gated
+
+    return change

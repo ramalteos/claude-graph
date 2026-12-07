@@ -1,0 +1,414 @@
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+from fake_github import FakeGitHub
+from langgraph.checkpoint.memory import InMemorySaver
+
+from claude_graph import okf
+from claude_graph.config import Settings
+from claude_graph.project.driver import (
+    EXIT_ANSWERS,
+    EXIT_BLOCKED,
+    EXIT_DONE,
+    EXIT_GATED,
+    Driver,
+    DriverBusy,
+    blocked_reason,
+    graph_id,
+)
+from claude_graph.project.panel import promote_task, task_doc_path
+from claude_graph.project.planner import PlanError
+from claude_graph.project.record import load_record, pid_path, projects_dir
+from claude_graph.state import MAX_TASK_ID, TASK_ID
+from fake_runner import APPROVE, CODED, PLAN, QA_PASS, FakeRunner, report, result
+
+NO_BOTS = Settings(review_bots=())
+QA_FAIL = result(report({"passed": False, "report": "QA-FAILED-X\nmore detail"}))
+PM_FAIL = result("crashed", exit_code=1)
+
+
+def make_repo(path: Path) -> None:
+    path.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
+    git = ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+
+
+def task(id, repo="api", deps=(), q=()):
+    return {
+        "id": id,
+        "title": f"Task {id}",
+        "description": f"Do {id}",
+        "target_repo": repo,
+        "context": f"Context of {id}",
+        "acceptance_criteria": [f"{id} works"],
+        "depends_on": list(deps),
+        "open_questions": list(q),
+    }
+
+
+def planned(*tasks, slug="health"):
+    return result(
+        report(
+            {
+                "project": {"slug": slug, "title": "Health", "description": "Add a health route"},
+                "objective": {"goal": "a health route", "done_when": ["GET /health answers"]},
+                "tasks": list(tasks),
+            }
+        )
+    )
+
+
+def happy(slug):
+    """One full task, its pm naming the branch `feat/<slug>`."""
+    spec = {"spec": f"SPEC-{slug}", "acceptance_criteria": ["AC"], "slug": f"feat/{slug}"}
+    return {
+        "pm": [result(report(spec))],
+        "architect": [PLAN],
+        "coder": [CODED],
+        "qa": [QA_PASS],
+        "reviewer": [APPROVE],
+    }
+
+
+def scripts(*per_task):
+    merged: dict[str, list] = {}
+    for script in per_task:
+        for role, results in script.items():
+            merged.setdefault(role, []).extend(results)
+    return merged
+
+
+@dataclass
+class World:
+    root: Path
+    panel: Path
+    state: Path
+    limits: Path
+    said: list[str] = field(default_factory=list)
+
+    def driver(self, planner, runner, github=None):
+        return Driver(
+            state=self.state,
+            planner_runner=planner,
+            task_runner=runner,
+            github=github or FakeGitHub(),
+            checkpointer=InMemorySaver(),
+            settings_for=lambda _: NO_BOTS,
+            repos_root=self.root,
+            bot_timeout_s=0,
+            say=self.said.append,
+            review_dir=self.limits,
+            review_poll_s=0,
+        )
+
+    def make(
+        self,
+        *tasks,
+        task_scripts=None,
+        gated=False,
+        max_iterations=None,
+        slug="health",
+        runner_cls=FakeRunner,
+        github=None,
+    ):
+        runner = runner_cls(task_scripts or {})
+        d = self.driver(FakeRunner({"planner": [planned(*tasks, slug=slug)]}), runner, github)
+        rec = d.create("add a health route", self.panel, gated, max_iterations)
+        return d, rec, runner, d.github
+
+    def load(self, slug):
+        return load_record(self.state, slug)
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    make_repo(root / "api")
+    make_repo(root / "infra")
+    monkeypatch.setenv("CLAUDE_BOX_ROOT", str(root))
+    return World(
+        root=root, panel=tmp_path / "panel", state=tmp_path / "state", limits=tmp_path / "limits"
+    )
+
+
+class InterruptAt(FakeRunner):
+    """Ctrl-C when `stop_at`'s box would start, once."""
+
+    stop_at = ""
+
+    def run(self, **kw):
+        if kw["role"] == self.stop_at:
+            self.stop_at = ""
+            raise KeyboardInterrupt
+        return super().run(**kw)
+
+
+class StopAtBots(FakeGitHub):
+    """Ctrl-C as the host's bots step starts, once."""
+
+    stop = True
+
+    def mark_ready(self, repo, number):
+        if self.stop:
+            self.stop = False
+            raise KeyboardInterrupt
+        super().mark_ready(repo, number)
+
+
+def test_create_writes_a_draft_project_under_a_free_slug(world):
+    planner = FakeRunner({"planner": [planned(task("t1")), planned(task("t1"))]})
+    d = world.driver(planner, FakeRunner({}))
+    first = d.create("add a health route", world.panel, False, None)
+    second = d.create("add a health route", world.panel, True, 4)
+    assert (first.slug, second.slug) == ("health", "health-2")
+    assert planner.calls[0]["task_id"].startswith("add-health-route-")
+    again = world.load("health-2")
+    assert (again.gated, again.max_iterations, again.request) == (True, 4, "add a health route")
+    assert [t.status for t in again.tasks] == ["draft"]
+    doc = str(task_doc_path(Path(second.panel), "health-2", "t1"))
+    assert okf.get(doc, "x-workflow") == "draft"
+
+
+def test_a_failed_plan_writes_nothing(world):
+    bad = planned(task("t1", repo="nope"))
+    d = world.driver(FakeRunner({"planner": [bad, bad]}), FakeRunner({}))
+    with pytest.raises(PlanError):
+        d.create("add a health route", world.panel, False, None)
+    assert not projects_dir(world.state).exists()
+    assert not world.panel.exists()
+
+
+def test_straight_through_builds_in_dependency_order(world):
+    d, rec, runner, _ = world.make(
+        task("t1"),
+        task("t2", deps=["t1"]),
+        task("t3", "infra"),
+        task_scripts=scripts(happy("one"), happy("two"), happy("three")),
+    )
+    code = d.run(rec.slug)
+    assert code == EXIT_DONE
+    assert [c["task_id"] for c in runner.calls if c["role"] == "pm"] == [
+        f"{rec.slug}-t1",
+        f"{rec.slug}-t2",
+        f"{rec.slug}-t3",
+    ]
+    after = world.load(rec.slug)
+    assert {t.status for t in after.tasks} == {"in-review"}
+    t1 = after.task("t1")
+    assert (t1.branch, t1.pr_number, t1.graph_status) == ("feat/one", 7, "done")
+    assert t1.result == "PR https://github.com/o/r/pull/7, approved by the reviewer"
+    assert not pid_path(world.state, rec.slug).exists()
+
+
+def test_same_repo_dependency_stacks_on_its_branch(world):
+    d, rec, runner, gh = world.make(
+        task("t1"), task("t2", deps=["t1"]), task_scripts=scripts(happy("one"), happy("two"))
+    )
+    d.run(rec.slug)
+    t2_calls = [c for c in runner.calls if c["task_id"].endswith("-t2")]
+    assert {c["base"] for c in t2_calls} == {"feat/one"}
+    assert gh.bases == ["main", "feat/one"]
+
+
+def test_a_first_task_starts_from_origin_default(world):
+    d, rec, runner, gh = world.make(
+        task("t1"), task("t2", deps=["t1"]), task_scripts=scripts(happy("one"), happy("two"))
+    )
+    d.run(rec.slug)
+    t1_calls = [c for c in runner.calls if c["task_id"].endswith("-t1")]
+    assert {c["base"] for c in t1_calls} == {"origin/main"} and gh.fetched == [world.root / "api"]
+
+
+def test_cross_repo_dependency_links_the_pr(world):
+    d, rec, runner, gh = world.make(
+        task("t1"),
+        task("t2", "infra", deps=["t1"]),
+        task_scripts=scripts(happy("one"), happy("two")),
+    )
+    assert d.run(rec.slug) == EXIT_DONE
+    assert "## Depends on\n\n- https://github.com/o/r/pull/7" in gh.bodies[-1]
+    assert "## Depends on" not in gh.bodies[0]
+    assert gh.fetched == [world.root / "api", world.root / "infra"]
+
+
+def test_gated_waits_for_promotion(world):
+    d, rec, runner, _ = world.make(task("t1"), task_scripts=happy("one"), gated=True)
+    assert d.run(rec.slug) == EXIT_GATED
+    assert not [c for c in runner.calls if c["role"] == "pm"]
+    assert world.load(rec.slug).task("t1").status == "draft"
+    promote_task(world.state, rec.slug, "t1")
+    assert d.run(rec.slug) == EXIT_DONE
+    assert world.load(rec.slug).task("t1").status == "in-review"
+
+
+def test_an_open_question_holds_its_task_and_dependents_only(world, capsys):
+    d, rec, runner, _ = world.make(
+        task("t1", q=["Q1: which queue?"]),
+        task("t2", deps=["t1"]),
+        task("t3", "infra"),
+        task_scripts=happy("three"),
+    )
+    assert d.run(rec.slug) == EXIT_ANSWERS
+    assert {c["task_id"] for c in runner.calls} == {f"{rec.slug}-t3"}
+    after = world.load(rec.slug)
+    assert [after.task(i).status for i in ("t1", "t2", "t3")] == ["draft", "draft", "in-review"]
+    out = capsys.readouterr().out
+    assert "Q1: which queue?" in out and "t2 draft: waiting on t1" in out
+    assert f"claude-graph answer --project {rec.slug}" in out
+    assert "claude-graph ui --actions" in out
+
+
+def test_a_blocked_dependency_holds_its_dependents_while_others_run(world, capsys):
+    d, rec, runner, _ = world.make(
+        task("t1"),
+        task("t2", deps=["t1"]),
+        task("t3", "infra"),
+        task_scripts=scripts({"pm": [PM_FAIL]}, happy("three")),
+    )
+    assert d.run(rec.slug) == EXIT_BLOCKED
+    after = world.load(rec.slug)
+    t1 = after.task("t1")
+    assert t1.status == "blocked" and t1.blocked_reason.startswith("pm box failed (exit 1)")
+    assert t1.blocked_reason.endswith(f"see: claude-graph logs {rec.slug}-t1 pm")
+    assert after.task("t2").status == "ready"
+    assert after.task("t3").status == "in-review"
+    out = capsys.readouterr().out
+    assert "t2 ready: waiting on t1" in out and "t1 blocked: pm box failed (exit 1)" in out
+
+
+def test_a_failed_task_is_retried_once_per_run(world):
+    d, rec, runner, _ = world.make(task("t1"), task_scripts={"pm": [PM_FAIL]})
+    assert d.run(rec.slug) == EXIT_BLOCKED
+    assert runner.roles() == ["pm"]
+    runner.scripts.update(happy("one"))
+    assert d.run(rec.slug) == EXIT_DONE
+    assert runner.roles() == ["pm", "pm", "architect", "coder", "qa", "reviewer"]
+    t1 = world.load(rec.slug).task("t1")
+    assert (t1.status, t1.blocked_reason) == ("in-review", "")
+
+
+def test_an_exhausted_task_needs_max_iterations(world):
+    d, rec, runner, _ = world.make(
+        task("t1"), task_scripts={**happy("one"), "qa": [QA_FAIL]}, max_iterations=1
+    )
+    assert d.run(rec.slug) == EXIT_BLOCKED
+    t1 = world.load(rec.slug).task("t1")
+    assert (t1.status, t1.graph_status) == ("blocked", "exhausted")
+    assert t1.blocked_reason.startswith("used its 1 coder runs; last qa: QA-FAILED-X")
+    assert "--max-iterations > 1" in t1.blocked_reason
+    calls = len(runner.calls)
+    assert d.run(rec.slug) == EXIT_BLOCKED
+    assert len(runner.calls) == calls
+    assert world.load(rec.slug).task("t1").blocked_reason == t1.blocked_reason  # not picked
+    runner.scripts.update(coder=[CODED], qa=[QA_PASS], reviewer=[APPROVE])
+    assert d.run(rec.slug, max_iterations=2) == EXIT_DONE
+    assert runner.roles()[calls:] == ["coder", "qa", "reviewer"]
+    after = world.load(rec.slug)
+    assert after.task("t1").status == "in-review" and after.max_iterations == 2
+
+
+def test_merged_pr_marks_done_and_the_project_done(world):
+    d, rec, _, gh = world.make(task("t1"), task_scripts=happy("one"))
+    d.run(rec.slug)
+    gh.states = {7: "MERGED"}
+    d.check_merged(rec.slug)
+    after = world.load(rec.slug)
+    assert after.task("t1").status == "done" and after.status == "done"
+    project_doc = Path(rec.panel) / "projects" / rec.slug / "project.md"
+    assert okf.get(str(project_doc), "x-workflow") == "done"
+
+
+def test_a_second_driver_is_refused(world):
+    d, rec, runner, _ = world.make(task("t1"), task_scripts=happy("one"))
+    pid_file = pid_path(world.state, rec.slug)
+    alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "claude_graph"])
+    try:
+        pid_file.write_text(str(alive.pid))
+        with pytest.raises(DriverBusy, match=str(alive.pid)):
+            d.run(rec.slug)
+        assert pid_file.read_text() == str(alive.pid)
+    finally:
+        alive.kill()
+        alive.wait()
+    assert runner.calls == []
+    assert d.run(rec.slug) == EXIT_DONE  # a dead driver's pid file is taken over
+    assert not pid_file.exists()
+
+
+def test_resume_continues_an_interrupted_task(world):
+    d, rec, runner, _ = world.make(task("t1"), task_scripts=happy("one"), runner_cls=InterruptAt)
+    runner.stop_at = "qa"
+    with pytest.raises(KeyboardInterrupt):
+        d.run(rec.slug)
+    assert world.load(rec.slug).task("t1").status == "in-progress"
+    assert not pid_path(world.state, rec.slug).exists()
+    done = len(runner.calls)
+    assert d.run(rec.slug) == EXIT_DONE
+    assert runner.roles()[done:] == ["qa", "reviewer"]
+    assert world.load(rec.slug).task("t1").status == "in-review"
+
+
+def test_an_interrupt_at_the_bots_step_keeps_the_task_in_progress(world):
+    d, rec, runner, _ = world.make(
+        task("t1"),
+        task("t2", deps=["t1"]),
+        task_scripts=scripts(happy("one"), happy("two")),
+        github=StopAtBots(),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        d.run(rec.slug)
+    mid = world.load(rec.slug)
+    t1, t2 = mid.task("t1"), mid.task("t2")
+    assert (t1.status, t1.graph_status) == ("in-progress", "done")
+    assert (t2.status, t2.graph_task) == ("ready", "")
+    assert not [c for c in runner.calls if c["task_id"].endswith("-t2")]
+    done = len(runner.calls)
+    assert d.run(rec.slug) == EXIT_DONE
+    assert world.load(rec.slug).task("t1").status == "in-review"
+    assert {c["task_id"] for c in runner.calls[done:]} == {f"{rec.slug}-t2"}
+
+
+def test_graph_ids_fit_max_task_id_even_with_a_suffix(world):
+    slug = "x" * 26 + "-" + "y" * 13
+    assert len(slug) == 40
+    first = graph_id(slug, "t1", lambda _: False)
+    subprocess.run(["git", "-C", str(world.root / "api"), "branch", first], check=True)
+    d, rec, runner, _ = world.make(task("t1"), task_scripts=happy("one"), slug=slug)
+    assert rec.slug == slug
+    d.run(rec.slug)
+    gid = world.load(rec.slug).task("t1").graph_task
+    assert len(gid) <= MAX_TASK_ID and gid.endswith("-t1-2") and TASK_ID.match(gid)
+    assert {c["task_id"] for c in runner.calls} == {gid}
+
+
+def test_panel_mirrors_status_after_each_node(world):
+    class Peek(FakeRunner):
+        doc = ""
+        seen: list = []
+
+        def run(self, **kw):
+            if kw["role"] == "coder":
+                self.seen.append((okf.get(self.doc, "x-workflow"), okf.get(self.doc, "graph_task")))
+            return super().run(**kw)
+
+    d, rec, runner, _ = world.make(task("t1"), task_scripts=happy("one"), runner_cls=Peek)
+    runner.doc, runner.seen = str(task_doc_path(Path(rec.panel), rec.slug, "t1")), []
+    d.run(rec.slug)
+    assert runner.seen == [("in-progress", f"{rec.slug}-t1")]
+
+
+def test_blocked_reason_is_one_short_line():
+    steps = [{"role": "coder", "exit_code": 0}]
+    publish = {"task_id": "x-t1", "status": "failed", "steps": steps, "ci_status": "error"}
+    publish["ci_summary"] = "push rejected: no remote\nhint: add one"
+    assert blocked_reason(publish) == "publish failed: push rejected: no remote"
+    long = {"task_id": "x-t1", "status": "exhausted", "steps": steps, "max_iterations": 3}
+    long["review_notes"] = "n" * 500
+    reason = blocked_reason(long)
+    assert len(reason) <= 200 and "\n" not in reason
+    assert reason.startswith("used its 3 coder runs; last coder: nnn")
+    assert reason.endswith("resume with --max-iterations > 3")
