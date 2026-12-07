@@ -10,6 +10,8 @@ from claude_graph.state import TaskState
 
 ROLES_DIR = Path(__file__).parent / "roles"
 ROLE_NAMES = ("pm", "architect", "coder", "qa", "reviewer")
+# Project roles run outside the graph, read-only and without a worktree: persona only.
+PROJECT_ROLES = ("planner", "fold")
 
 
 # How each role signs on GitHub: `<login>-<agent>`, the way other agents on these repos sign.
@@ -24,9 +26,11 @@ AGENT_NAMES = {
 
 def system_prompt(role: str) -> str:
     """The role's persona, then the shared rules, then the code standards every role is held to,
-    then how it signs what it posts on GitHub."""
+    then how it signs what it posts on GitHub. A project role gets its persona alone."""
     _check(role)
     persona = (ROLES_DIR / f"{role}.md").read_text(encoding="utf-8")
+    if role in PROJECT_ROLES:
+        return persona
     rules = (ROLES_DIR / "_rules.md").read_text(encoding="utf-8")
     standards = (ROLES_DIR / "_standards.md").read_text(encoding="utf-8")
     return f"{persona}\n\n---\n\n{rules}\n\n---\n\n{standards}\n\n---\n\n{_signature(role)}"
@@ -45,7 +49,7 @@ def _signature(role: str) -> str:
 
 def user_prompt(role: str, state: TaskState, slack_channel: str = "") -> str:
     """What this role is asked to do now: the request plus what earlier roles produced."""
-    _check(role)
+    _check(role, ROLE_NAMES)
     parts = [
         f"# Task {state['task_id']}",
         f"Branch: {state.get('branch') or BRANCH_PREFIX + state['task_id']}",
@@ -179,6 +183,6 @@ def _section(parts: list[str], title: str, body: str | None) -> None:
         parts += ["", f"## {title}", body]
 
 
-def _check(role: str) -> None:
-    if role not in ROLE_NAMES:
+def _check(role: str, names: tuple[str, ...] = ROLE_NAMES + PROJECT_ROLES) -> None:
+    if role not in names:
         raise KeyError(role)

@@ -11,7 +11,9 @@ from claude_graph.review import LOGIN
 
 DEFAULT_ENGINE = "container"  # Apple `container`; CLAUDE_BOX_ENGINE semantics
 
-DEFAULT_MODELS = {role: "opus" for role in ("pm", "architect", "coder", "qa", "reviewer")}
+DEFAULT_MODELS = {
+    role: "opus" for role in ("pm", "architect", "coder", "qa", "reviewer", "planner", "fold")
+}
 DEFAULT_EFFORT = "xhigh"
 
 

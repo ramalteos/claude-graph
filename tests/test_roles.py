@@ -1,6 +1,6 @@
 import pytest
 
-from claude_graph.roles import ROLE_NAMES, system_prompt, user_prompt
+from claude_graph.roles import PROJECT_ROLES, ROLE_NAMES, ROLES_DIR, system_prompt, user_prompt
 from claude_graph.state import initial_state
 
 
@@ -201,3 +201,23 @@ def test_coder_prompt_lists_depends_on():
     text = user_prompt("coder", state(depends_on_prs=[url]))
     assert url in text.split("## Depends on (other repos, not merged yet)")[1]
     assert "do not copy their code" in text
+
+
+@pytest.mark.parametrize("role", PROJECT_ROLES)
+def test_system_prompt_for_project_roles_is_the_persona_only(role):
+    text = system_prompt(role)
+    assert text == (ROLES_DIR / f"{role}.md").read_text(encoding="utf-8")
+    assert "## Report" in text and "read-only" in text
+    assert "Shared rules" not in text and "## Standards" not in text
+
+
+def test_user_prompt_stays_graph_only():
+    for role in PROJECT_ROLES:
+        with pytest.raises(KeyError):
+            user_prompt(role, state())
+
+
+def test_project_roles_have_model_defaults():
+    from claude_graph.config import Settings
+
+    assert [Settings().model(r) for r in PROJECT_ROLES] == ["opus", "opus"]
