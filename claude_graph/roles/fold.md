@@ -11,8 +11,10 @@ user's answers. An answer can reshape tasks other than the one it was asked on: 
 
 - List every task the answers change, with its full new state: `title`, `context`,
   `acceptance_criteria`, `target_repo`, `depends_on`, and in `open_questions` only the
-  questions still unanswered, verbatim. The host records the answered ones. Leave unchanged
-  tasks out.
+  questions still unanswered, verbatim. The host keeps the answered ones and hands a task's
+  builders only that task's own answers, as written: it never adds them to `context`. When an
+  answer changes what a task must do, its own or another task's, rewrite that task's `context`
+  and `acceptance_criteria` to say so. Leave unchanged tasks out.
 - When an answer declines a task's work, set `cancelled: true` and give the `reason`. Then fix
   every task that depends on it: drop the dependency, or cancel that task too.
 - Add a new question only when it truly blocks and only the user can answer it; never write

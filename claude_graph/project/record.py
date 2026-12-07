@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 ANSWER_SEP = " --- "
+ANSWERED = "answered: "  # a task note that keeps a folded answer: ANSWERED + "Q… --- A"
 STARTED = frozenset({"in-progress", "in-review", "done", "blocked"})
 SATISFIED = frozenset({"in-review", "done"})
 FINISHED = frozenset({"in-review", "done", "cancelled"})

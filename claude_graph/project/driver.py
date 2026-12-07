@@ -28,6 +28,7 @@ from claude_graph.project.plan import (
 )
 from claude_graph.project.planner import FoldError, fold_project, list_repos, plan_project
 from claude_graph.project.record import (
+    ANSWERED,
     FINISHED,
     SATISFIED,
     Objective,
@@ -529,12 +530,16 @@ class Driver:
             for dep in (record.task(d) for d in task.depends_on)
             if dep.target_repo != task.target_repo and dep.pr_url
         ]
+        request = (
+            f"{task.title}\n\n{task.context}\n\n"
+            f"Task {task.id} of project {record.title} ({record.slug})."
+        )
+        answers = [n.removeprefix(ANSWERED) for n in task.notes if n.startswith(ANSWERED)]
+        if answers:  # the builders never see the notes, only this request
+            request += "\n\n## Answers from the user\n\n" + "\n".join(f"- {a}" for a in answers)
         state = initial_state(
             task_id=gid,
-            request=(
-                f"{task.title}\n\n{task.context}\n\n"
-                f"Task {task.id} of project {record.title} ({record.slug})."
-            ),
+            request=request,
             repo=str(repo),
             max_iterations=record.max_iterations or DEFAULT_MAX_ITERATIONS,
             publish=True,

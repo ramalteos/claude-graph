@@ -743,6 +743,29 @@ def test_an_answer_saved_after_the_fold_check_is_folded_before_its_task_starts(
     assert len(pm) == 1 and "send to dlq" in pm[0]["prompt"]
 
 
+def test_the_users_answers_reach_the_builders_even_when_the_fold_keeps_the_context(
+    world, monkeypatch
+):
+    d, rec, runner, _ = world.make(
+        task("t1", q=["Q1: which queue?", "Q2: how many retries?"]), task_scripts=happy("one")
+    )
+    answer_question(world.state, rec.slug, "t1", 1, "Q1: which queue?", "dlq-main")
+    answer_question(world.state, rec.slug, "t1", 2, "Q2: how many retries?", "3")
+    d.planner_runner = FakeRunner({"fold": [folded(entry("t1"))]})  # context unchanged
+    bounded(d, monkeypatch)
+    assert d.run(rec.slug) == EXIT_DONE
+    [pm] = [c for c in runner.calls if c["role"] == "pm"]
+    assert (
+        "## Answers from the user\n\n- Q1: which queue? --- dlq-main\n- Q2: how many retries? --- 3"
+    ) in pm["prompt"]
+
+
+def test_a_task_without_answers_gets_no_answers_section(world):
+    d, rec, runner, _ = world.make(task("t1"), task_scripts=happy("one"))
+    assert d.run(rec.slug) == EXIT_DONE
+    assert all("Answers from the user" not in c["prompt"] for c in runner.calls)
+
+
 def test_a_draft_with_an_unfolded_answer_is_not_promoted(world, monkeypatch):
     d, rec, runner, _ = world.make(task("t1", q=["Q1: which queue?"]))
     answer_after_the_fold_check(world, d, monkeypatch)

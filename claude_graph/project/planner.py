@@ -15,6 +15,7 @@ from claude_graph.config import Settings
 from claude_graph.project.plan import records_from_report, validate
 from claude_graph.project.record import (
     ANSWER_SEP,
+    ANSWERED,
     STARTED,
     ProjectRecord,
     TaskRecord,
@@ -249,7 +250,7 @@ def apply_fold(record: ProjectRecord, report: FoldReport) -> tuple[list[TaskReco
     Entries for unknown ids are skipped: `fold_project` reports them."""
     tasks = copy.deepcopy(record.tasks)
     for task in tasks:
-        task.notes += [f"answered: {q}" for q in task.open_questions if _answered(q)]
+        task.notes += [f"{ANSWERED}{q}" for q in task.open_questions if _answered(q)]
         task.open_questions = _open(task.open_questions)
     by_id = {t.id: t for t in tasks}
     lines: list[str] = []
