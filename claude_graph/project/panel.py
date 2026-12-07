@@ -121,11 +121,16 @@ _INDEX = {
 }
 
 
-def ensure_panel(panel: Path) -> Path:
+def _checked_panel(panel: Path) -> Path:
     panel = Path(panel).expanduser().resolve()
     root = box_root().resolve()
     if panel == root or root in panel.parents:
         raise PanelError(f"panel {panel} must not be inside the claude-box root {root}")
+    return panel
+
+
+def ensure_panel(panel: Path) -> Path:
+    panel = _checked_panel(panel)
     (panel / "projects").mkdir(parents=True, exist_ok=True)
     (panel / "objectives").mkdir(parents=True, exist_ok=True)
     index = panel / "index.md"
@@ -221,15 +226,33 @@ def _task_doc(record: ProjectRecord, task: TaskRecord) -> str:
     return okf.render_frontmatter(fields) + body
 
 
+def _plan_render(record: ProjectRecord) -> tuple[Path, list[tuple[Path, str]]]:
+    """Every document of the project with its target path, each checked to resolve inside the
+    panel. Writes nothing, so a refusal changes nothing."""
+    panel = _checked_panel(Path(record.panel))
+    base = panel / "projects" / record.slug
+    docs = [
+        (base / "project.md", _project_doc(record)),
+        (base / "index.md", _index_doc(record)),
+        (panel / "objectives" / f"{record.slug}.md", _objective_doc(record)),
+    ]
+    for task in record.tasks:
+        docs.append((task_doc_path(panel, record.slug, task.id), _task_doc(record, task)))
+    for path, _ in docs:
+        if not path.resolve().is_relative_to(panel):
+            raise PanelError(f"{path} resolves outside the panel {panel}")
+    return panel, docs
+
+
+def _write_render(panel: Path, docs: list[tuple[Path, str]]) -> None:
+    ensure_panel(panel)
+    for path, text in docs:
+        atomic_write(path, text)
+
+
 def render_project(record: ProjectRecord) -> None:
     """Write every document of the project under `record.panel`."""
-    panel = ensure_panel(Path(record.panel))
-    base = panel / "projects" / record.slug
-    atomic_write(base / "project.md", _project_doc(record))
-    atomic_write(base / "index.md", _index_doc(record))
-    atomic_write(panel / "objectives" / f"{record.slug}.md", _objective_doc(record))
-    for task in record.tasks:
-        atomic_write(task_doc_path(panel, record.slug, task.id), _task_doc(record, task))
+    _write_render(*_plan_render(record))
 
 
 # --- locked updates ---------------------------------------------------------------------
@@ -251,8 +274,9 @@ def update_project(
             if before.get(task.id) != asdict(task):
                 task.updated = now
         record.updated = now
+        plan = _plan_render(record)  # refuses before anything is saved or written
         save_record(state, record)
-        render_project(record)
+        _write_render(*plan)
         return record
 
 

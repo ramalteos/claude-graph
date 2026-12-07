@@ -343,3 +343,44 @@ def test_promote_task_and_its_refusals(env):
 
 def test_task_doc_path_shape():
     assert pn.task_doc_path(Path("/p"), "s", "t1") == Path("/p/projects/s/tasks/t1.md")
+
+
+def test_promote_refuses_a_symlinked_tasks_dir_and_changes_nothing(env):
+    tmp, panel, state, record = env
+    pn.render_project(record)
+    elsewhere = tmp / "elsewhere"
+    tasks = panel / "projects" / SLUG / "tasks"
+    for child in tasks.iterdir():
+        child.unlink()
+    tasks.rmdir()
+    elsewhere.mkdir()
+    os.symlink(elsewhere, tasks)
+    before = asdict(load_record(state, SLUG))
+    with pytest.raises(pn.PanelError):
+        pn.promote_task(state, SLUG, "t1")
+    assert asdict(load_record(state, SLUG)) == before
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_a_task_id_that_escapes_the_panel_is_refused(env):
+    tmp, panel, state, record = env
+    record.tasks.append(make_task("../../../../evil", "api"))
+    save_record(state, record)
+    before = asdict(load_record(state, SLUG))
+    with pytest.raises(pn.PanelError):
+        pn.update_project(state, SLUG, lambda r: setattr(r.task("t1"), "status", "ready"))
+    with pytest.raises(pn.PanelError):
+        pn.render_project(record)
+    assert asdict(load_record(state, SLUG)) == before
+    assert not (tmp / "evil.md").exists() and not panel.exists()
+
+
+def test_update_project_with_a_panel_in_the_box_root_saves_nothing(env):
+    tmp, _, state, record = env
+    record.panel = str(tmp / "root" / "panel")
+    save_record(state, record)
+    before = asdict(load_record(state, SLUG))
+    with pytest.raises(pn.PanelError):
+        pn.update_project(state, SLUG, lambda r: setattr(r.task("t1"), "status", "ready"))
+    assert asdict(load_record(state, SLUG)) == before
+    assert not (tmp / "root" / "panel").exists()
