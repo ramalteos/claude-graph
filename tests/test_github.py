@@ -182,3 +182,46 @@ def test_wait_bot_review_reads_coderabbit_after_a_point_in_time(world, monkeypat
     monkeypatch.setenv("FAKE_GH_COMMENTS", "[]")
     monkeypatch.setenv("FAKE_GH_REVIEWS", "[]")
     assert gh.bot_present(repo, 7) is False
+
+
+def _git(repo, *args):
+    cmd = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args]
+    subprocess.run(cmd, check=True, capture_output=True)
+
+
+def test_default_branch_follows_origin_head(world):
+    repo, _, _ = world
+    gh = GhGitHub()
+    gh.push(repo, "main")
+    gh.fetch(repo)
+    _git(repo, "update-ref", "-d", "refs/remotes/origin/HEAD")
+    assert gh.default_branch(repo) == "main"
+    # the ref is back only if `git remote set-head origin --auto` ran
+    _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD")
+
+
+def test_default_branch_of_a_trunk_repo(tmp_path, monkeypatch):
+    bare = tmp_path / "trunk.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "trunk", str(bare)], check=True)
+    repo = tmp_path / "trunk-repo"
+    subprocess.run(["git", "init", "-q", "-b", "trunk", str(repo)], check=True)
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "init")
+    _git(repo, "remote", "add", "origin", str(bare))
+    gh = GhGitHub()
+    gh.push(repo, "trunk")
+    gh.fetch(repo)
+    assert gh.default_branch(repo) == "trunk"
+
+
+def test_fetch_without_origin_is_a_publish_error(tmp_path):
+    repo = tmp_path / "bare-less"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    with pytest.raises(PublishError):
+        GhGitHub().fetch(repo)
+
+
+def test_pr_state_reads_gh(world, monkeypatch):
+    repo, _, tmp = world
+    monkeypatch.setenv("FAKE_GH_PR_STATE", "MERGED")
+    assert GhGitHub().pr_state(repo, 7) == "MERGED"
+    assert "pr view 7 --json state" in argv_log(tmp)

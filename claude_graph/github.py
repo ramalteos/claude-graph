@@ -50,6 +50,12 @@ class BotReview:
 class GitHub(Protocol):
     def push(self, repo: Path, branch: str) -> None: ...
 
+    def fetch(self, repo: Path) -> None: ...
+
+    def default_branch(self, repo: Path) -> str: ...
+
+    def pr_state(self, repo: Path, number: int) -> str: ...
+
     def ensure_pr(
         self, repo: Path, branch: str, base: str, title: str, body: str
     ) -> PullRequest: ...
@@ -81,6 +87,39 @@ class GhGitHub:
 
     def push(self, repo: Path, branch: str) -> None:
         _run(["git", "-C", str(repo), "push", "-u", "origin", branch], timeout=300)
+
+    def fetch(self, repo: Path) -> None:
+        _run(["git", "-C", str(repo), "fetch", "origin"], timeout=300)
+
+    def default_branch(self, repo: Path) -> str:
+        """origin's default branch; `set-head --auto` once when origin/HEAD is unset, else main."""
+        for attempt in range(2):
+            proc = subprocess.run(
+                ["git", "-C", str(repo), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip().removeprefix("origin/")
+            if attempt == 0:
+                subprocess.run(
+                    ["git", "-C", str(repo), "remote", "set-head", "origin", "--auto"],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+        return "main"
+
+    def pr_state(self, repo: Path, number: int) -> str:
+        """OPEN, MERGED or CLOSED."""
+        out = _run([self.gh, "pr", "view", str(number), "--json", "state"], cwd=repo, timeout=60)
+        try:
+            return str(json.loads(out)["state"])
+        except (ValueError, KeyError, TypeError) as e:
+            raise PublishError(f"pr view #{number}: {e}") from None
 
     def ensure_pr(self, repo: Path, branch: str, base: str, title: str, body: str) -> PullRequest:
         listed = _run(

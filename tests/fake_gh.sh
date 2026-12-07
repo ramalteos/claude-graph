@@ -14,6 +14,7 @@ case "$1 $2" in
                  [ -n "${FAKE_GH_SLEEP:-}" ] && sleep "$FAKE_GH_SLEEP"; exit "${FAKE_GH_WATCH_EXIT:-0}"
                fi
                [ -n "${FAKE_GH_CHECKS:-}" ] && [ -f "$FAKE_GH_CHECKS" ] && cat "$FAKE_GH_CHECKS" || echo '[]' ;;
+  "pr view")   printf '{"state":"%s"}' "${FAKE_GH_PR_STATE:-OPEN}" ;;
   "pr ready")  exit 0 ;;
   "label list") printf '%s' "${FAKE_GH_LABELS:-[]}" ;;
   "api --paginate") case "$3" in

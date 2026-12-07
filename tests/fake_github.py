@@ -29,6 +29,10 @@ class FakeGitHub:
     on_ask: list[ReviewScan] = field(default_factory=list)
     asked: list[tuple[int, str]] = field(default_factory=list)
     fail_scan: bool = False
+    fetched: list[Path] = field(default_factory=list)
+    default: str = "main"
+    states: dict[int, str] = field(default_factory=dict)  # missing means OPEN
+    bases: list[str] = field(default_factory=list)
 
     def push(self, repo: Path, branch: str) -> None:
         self.calls.append("push")
@@ -36,8 +40,21 @@ class FakeGitHub:
         if self.fail_push:
             raise PublishError("push rejected: no remote")
 
+    def fetch(self, repo: Path) -> None:
+        self.calls.append("fetch")
+        self.fetched.append(repo)
+
+    def default_branch(self, repo: Path) -> str:
+        self.calls.append("default_branch")
+        return self.default
+
+    def pr_state(self, repo: Path, number: int) -> str:
+        self.calls.append("pr_state")
+        return self.states.get(number, "OPEN")
+
     def ensure_pr(self, repo: Path, branch: str, base: str, title: str, body: str) -> PullRequest:
         self.calls.append("ensure_pr")
+        self.bases.append(base)
         self.titles.append(title)
         self.bodies.append(body)
         if branch not in self.prs:
