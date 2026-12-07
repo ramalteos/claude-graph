@@ -408,6 +408,26 @@ def test_merged_pr_marks_done_and_the_project_done(world):
     assert okf.get(str(project_doc), "x-workflow") == "done"
 
 
+def test_a_pr_closed_without_merging_blocks_its_task_until_reopened(world, monkeypatch, capsys):
+    d, rec, runner, gh = world.make(task("t1"), task_scripts=happy("one"))
+    d.run(rec.slug)
+    gh.states = {7: "CLOSED"}
+    bounded(d, monkeypatch)
+    assert d.run(rec.slug) == EXIT_BLOCKED
+    after = world.load(rec.slug)
+    t1 = after.task("t1")
+    assert (t1.status, after.status) == ("blocked", "active")
+    assert t1.blocked_reason == "PR closed without merging; reopen it or cancel the task"
+    assert "t1 blocked: PR closed without merging; reopen it or cancel the task" in (
+        capsys.readouterr().out
+    )
+    assert len(runner.calls) == 5  # never rebuilt
+    gh.states = {}  # reopened
+    assert d.run(rec.slug) == EXIT_DONE
+    t1 = world.load(rec.slug).task("t1")
+    assert (t1.status, t1.blocked_reason, len(runner.calls)) == ("in-review", "", 5)
+
+
 def test_a_second_driver_is_refused(world):
     d, rec, runner, _ = world.make(task("t1"), task_scripts=happy("one"))
     pid_file = pid_path(world.state, rec.slug)

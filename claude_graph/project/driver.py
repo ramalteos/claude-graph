@@ -57,6 +57,7 @@ from claude_graph.state import DEFAULT_MAX_ITERATIONS, MAX_TASK_ID, TaskState, i
 
 EXIT_DONE, EXIT_BLOCKED, EXIT_ANSWERS, EXIT_GATED = 0, 1, 2, 3
 MAX_REASON = 200
+PR_CLOSED = "PR closed without merging; reopen it or cancel the task"
 PROJECT_SLUG_MAX = 40  # what plan.PROJECT_SLUG allows
 
 
@@ -359,24 +360,25 @@ class Driver:
             return True
 
     def check_merged(self, slug: str) -> None:
-        """An in-review task whose PR merged is done; with every task done or cancelled, so is
-        the project."""
+        """An in-review task whose PR merged is done; one whose PR closed unmerged is blocked
+        until the PR is reopened. With every task done or cancelled, so is the project."""
         record = self._load(slug)
-        merged = {
-            t.id: t.pr_number
-            for t in record.tasks
-            if t.status == "in-review"
-            and t.pr_number
-            and self.github.pr_state(self.repos_root / t.target_repo, t.pr_number) == "MERGED"
-        }
-        if not merged and (record.status == "done" or not _all_closed(record)):
+        moved = {}
+        for t in record.tasks:
+            closed = t.status == "blocked" and t.blocked_reason == PR_CLOSED
+            if t.pr_number and (t.status == "in-review" or closed):
+                state = self.github.pr_state(self.repos_root / t.target_repo, t.pr_number)
+                status, reason = _after_pr(state)
+                if status != t.status:
+                    moved[t.id] = (t.status, t.pr_number, status, reason)
+        if not moved and (record.status == "done" or not _all_closed(record)):
             return
 
         def change(rec: ProjectRecord) -> None:
-            for task_id, number in merged.items():
+            for task_id, (was, number, status, reason) in moved.items():
                 task = rec.task(task_id)
-                if task.status == "in-review" and task.pr_number == number:
-                    task.status = "done"
+                if task.status == was and task.pr_number == number:
+                    task.status, task.blocked_reason = status, reason
             if _all_closed(rec):
                 rec.status = "done"
 
@@ -586,6 +588,15 @@ class Driver:
             task.blocked_reason = f"used its {cap} coder runs; resume with --max-iterations > {cap}"
 
         update_project(self.state, slug, change)
+
+
+def _after_pr(state: str) -> tuple[str, str]:
+    """A built task's column and blocked reason for its PR's state."""
+    if state == "MERGED":
+        return "done", ""
+    if state == "CLOSED":
+        return "blocked", PR_CLOSED
+    return "in-review", ""
 
 
 def _all_closed(record: ProjectRecord) -> bool:
