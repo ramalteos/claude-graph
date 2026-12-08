@@ -23,6 +23,7 @@ lint: install
 
 test: lint
 	$(BIN)/pytest -q
+	$(BIN)/python scripts/check_sandbox.py
 
 # Re-resolve pyproject in a throwaway venv; the lock is replaced only by a non-empty freeze.
 lock:

@@ -44,9 +44,12 @@ submodule). The orchestrator is Python; the engine side is bash in the sandbox r
 ## Working here
 
 - `make setup` bootstraps a clone (venv, pinned install, `claude-graph setup`).
-- `make test` = ruff check + format check + pytest. No containers, no tokens: the suite
-  runs against `tests/fake_claude_box.sh` and `tests/fake_runner.py`. Verified on macOS and
-  Linux, Python 3.12 or newer.
+- `make test` = ruff check + format check + pytest + `scripts/check_sandbox.py`. No
+  containers, no tokens: the suite runs against `tests/fake_claude_box.sh` and
+  `tests/fake_runner.py`. Verified on macOS and Linux, Python 3.12 or newer. The last step
+  fails when `sandbox` points at a claude-box commit the published claude-box lacks (claude-box
+  is pushed rarely, and such a pointer breaks every clone); it skips when that remote is
+  unreachable.
 - Dependencies are pinned in `requirements.lock` (pip constraints). After touching
   `pyproject.toml` dependencies run `make lock` and commit the result.
 - The bash side of the headless seam is tested in the sandbox repo:

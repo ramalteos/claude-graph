@@ -59,6 +59,11 @@ The submodule URL is relative (`../claude-box`), so clone from the host that has
 repos side by side and make sure you can read both. Without the submodule, `setup` tells
 you to run `git submodule update --init`, or you point `--runner` at any current `abox`.
 
+A checkout whose submodule URL is a local path (`/…/claude-box`, not a GitHub URL) cannot
+update it with `git submodule update`: git refuses the file transport inside submodule
+commands since 2.38.1 (`fatal: transport 'file' not allowed`). For your own repo, allow it once:
+`git -C sandbox config protocol.file.allow always`.
+
 `make setup` creates `.venv` with the newest `python3.1x` on your PATH (override with
 `make setup PY=/path/to/python`), installs the exact versions in `requirements.lock`,
 then runs `claude-graph setup`. That starts the `container` daemon, builds the sandbox
@@ -395,7 +400,7 @@ State lives in `~/Library/Application Support/claude-graph/` (override with
 ## Tests
 
 ```sh
-make test                   # ruff check + format check + pytest; no containers, no tokens
+make test                   # ruff check + format check + pytest + sandbox pointer is published
 .venv/bin/pytest -q         # the suite alone: a scripted fake runner + a fake abox
 ```
 
