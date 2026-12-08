@@ -28,36 +28,108 @@ local: no push, no PR, QA runs everything itself.
 No Anthropic API key is involved: the boxes use the Claude Code login that the sandbox
 already keeps. The orchestrator never talks to the container engine itself.
 
-## Quick start
+## Getting started
+
+Six steps, in order. Each says what to run and what you should see.
+
+### 1. Install the prerequisites
+
+You need macOS 26 or newer on Apple Silicon, Homebrew, a Claude account that Claude Code can
+log in with (no Anthropic API key), and a GitHub account that can push to the repos you will
+work on.
+
+```sh
+brew install --cask container      # Apple's container engine; a signed pkg, asks for your password
+brew install python@3.14           # 3.12 or newer; macOS's own python3 is too old
+brew install gh                    # GitHub CLI, unless you have it
+```
+
+### 2. Clone and set up
 
 ```sh
 git clone --recurse-submodules https://github.com/ramalteos/claude-graph.git
 cd claude-graph
-make setup                                        # once per machine; must end with "everything is in place"
-gh auth login                                     # if not done yet: the host pushes and opens PRs with it
-claude-graph ui --actions &                       # dashboard: http://127.0.0.1:8765/
-cd <repo>
-claude-graph run "<what you want done>"           # one task; or: claude-graph run <repo> "<request>" from anywhere
-claude-graph do "<a bigger request>"              # a project: planned into tasks across your repos (see Projects)
+make setup
 ```
 
-`setup` links `claude-graph` and `abox` into `~/.local/bin` (and says so if that folder is
-not on your PATH) and lists anything missing with the command that fixes it; the one step it cannot do for you is the sandbox login
-(`abox <repo>`, then `/login`, `/exit`). Ctrl-C during a run stops the box; continue later
-with `claude-graph run --resume <task-id>`. Details below.
+Cloning a private copy instead? Run `gh auth login` and `gh auth setup-git` first, so git can
+read it and its submodule.
 
-## Setup (once)
+`make setup` prints one line per item: `ok`, `fixed`, or `TODO` followed by the exact command
+that fixes it. Run each TODO command, then `make setup` again, until the last line reads
+`everything is in place`. The one TODO it cannot fix for you is the Claude login: that is
+step 3.
 
-Prerequisites: macOS 26 or newer on Apple Silicon, Homebrew, a Claude account that
-Claude Code can log in with. Nothing here needs an Anthropic API key.
+### 3. Log in to Claude, once, inside a box
+
+Every agent is a Claude Code session inside a sandbox box, and a box that runs on its own
+cannot answer a login prompt. So you log in once, in a box you open yourself, with `abox`:
 
 ```sh
-brew install --cask container                     # Apple `container`; a signed pkg, asks for your password
-brew install python@3.14                          # 3.12 or newer (3.15 works too); macOS's own python3 is 3.9
-git clone --recurse-submodules <this repo>
-cd claude-graph
-make setup                                        # venv + pinned install + `claude-graph setup`
+abox .        # from inside the claude-graph folder; any repo path works, and setup's TODO line prints one
 ```
+
+A Claude Code session opens inside the box. Type `/login`, finish in the browser, then type
+`/exit`. Run `make setup` again: it now shows `sandbox login (ok)`.
+
+What `abox` is: the sandbox runner from the claude-box repo (this repo's `sandbox/`
+submodule), with its engine pinned to Apple `container`. `make setup` linked it into
+`~/.local/bin`. `claude-box` is the same runner on Docker by default, and both keep one
+login in `~/Library/Application Support/claude-box`, so a login through either counts for
+every box afterwards. Log in again only when `make setup`, a run or the dashboard header says
+`expired`, `refresh-expired` or `missing`.
+
+### 4. Log in to GitHub
+
+```sh
+gh auth login
+```
+
+The host pushes each task's branch and opens its pull request with this login, and passes
+the token into the boxes so QA can read CI and the reviewer can post its review. Use an
+account that can push to the repos you will work on. Only tasks run with `--no-publish` work
+without it.
+
+### 5. Start the dashboard
+
+In a terminal of its own, and leave it running:
+
+```sh
+claude-graph ui --actions
+```
+
+Open http://127.0.0.1:8765/. The header shows the Claude login state, which should read `ok`.
+`--actions` lets the page start, resume and stop tasks and save your answers; without it the
+page only shows what is happening.
+
+### 6. Start a task
+
+From a second terminal, in the repo you want changed:
+
+```sh
+cd ~/Documents/GitHub/<repo>
+claude-graph run "add a /health endpoint that reports DB status"
+```
+
+Or press **new task** on the dashboard and give the repo's absolute path and the request.
+
+What you see: the task appears on the dashboard's board, and its boxes run one after another
+(pm, architect, coder, then qa and the reviewer), each under **In flight** with a live log.
+After the coder, the host opens a draft pull request, linked on the task's card; it is marked
+ready for review once the reviewer approves. The terminal prints a summary when the task ends.
+
+- To stop, press Ctrl-C: the box stops and the task can continue later with
+  `claude-graph run --resume <task-id>`, or the dashboard's **resume**.
+- For a bigger request across several repos, `claude-graph do "<request>"` plans it into
+  tasks and builds them one by one (see [Projects](#projects)).
+
+## Setup details
+
+`make setup` creates `.venv` with the newest `python3.1x` on your PATH (override with
+`make setup PY=/path/to/python`), installs the exact versions in `requirements.lock`, then
+runs `claude-graph setup`: it starts the `container` daemon, builds the sandbox image (a few
+minutes, once), links `claude-graph` and `abox` into `~/.local/bin` (and says so when that
+folder is not on your PATH), and checks the Claude login. It exits 1 while anything is left.
 
 The submodule URL is relative (`../claude-box`): cloned from GitHub, the sandbox comes from
 the claude-box under the same account. For a private copy, run `gh auth setup-git` once first,
@@ -70,26 +142,6 @@ update it with `git submodule update`: git refuses the file transport inside sub
 commands since 2.38.1 (`fatal: transport 'file' not allowed`). For your own repo, allow it once:
 `git -C sandbox config protocol.file.allow always`.
 
-`make setup` creates `.venv` with the newest `python3.1x` on your PATH (override with
-`make setup PY=/path/to/python`), installs the exact versions in `requirements.lock`,
-then runs `claude-graph setup`. That starts the `container` daemon, builds the sandbox
-image for that engine (a few minutes, once), links `claude-graph` and `abox` into
-`~/.local/bin`, and checks the sandbox login. It prints
-one line per item — `ok`, `fixed`, or `TODO` with the exact command — and exits 1 while
-anything is left. Re-run it until it is quiet. The two things only a human can do:
-
-1. the `brew install --cask container` above (needs your password);
-2. **log in once, inside a box.** Headless boxes cannot answer a login prompt:
-
-   ```sh
-   abox <path to this clone>                      # setup prints the exact command
-   ```
-
-   Inside Claude Code type `/login`, finish in the browser, then `/exit`. The credentials
-   persist in the sandbox's own login file under `~/Library/Application Support/` and
-   every later box reuses them. Repeat this whenever `setup` or a run reports
-   `refresh-expired` or `missing`.
-
 Where the sandbox runner comes from, first match wins: `CLAUDE_GRAPH_RUNNER`; `abox` on
 PATH; the `sandbox/` submodule of this repo; a clone next to this repo.
 `--runner <path>` overrides per command. The engine is passed explicitly on every call, so
@@ -99,11 +151,6 @@ old to have the `headless` command.
 Repos anywhere on disk work. Those under `CLAUDE_BOX_ROOT` (default `~/Documents/GitHub`)
 are mounted with their siblings at the same path inside the box; a repo elsewhere is
 mounted alone, and its task worktrees land in `<repo>/.claude-box-runs/` (git-excluded).
-
-`gh auth login` on the host, with an account that can push to the target repo and open
-pull requests on it. The host uses it to push and to open the PR; `abox` forwards the same
-token into boxes, where QA reads CI logs and the reviewer posts its review. Only
-`--no-publish` tasks work without it.
 
 ## What persists after setup
 
@@ -126,15 +173,7 @@ Nothing in the setup list repeats. On every later `claude-graph run`:
 Do not export `ANTHROPIC_API_KEY` in the shell you run claude-graph from: `abox`
 forwards it, and Claude Code then bills the key instead of using the login.
 
-## Run a task
-
-Two terminals. First the dashboard, then the run:
-
-```sh
-claude-graph ui --actions                              # terminal 1 → http://127.0.0.1:8765/
-cd <repo>                                              # terminal 2
-claude-graph run "add a /health endpoint that reports DB status"
-```
+## Running tasks
 
 `claude-graph run <repo> "<request>"` works from anywhere; without a path the current
 directory is the repo, as with the sandbox CLI. The first word is the repo when it is a
@@ -441,7 +480,7 @@ without the submodule).
 - **`runner not found`**: `git submodule update --init`, or pass `--runner <path to abox>`.
 - **`Repository not found` cloning a private copy**: git asks the macOS Keychain, which may hold
   another GitHub login. `gh auth switch -u <owner>` and `gh auth setup-git`, then clone again.
-- **A task's first box fails with an auth error**: log in once interactively (Setup, item 2).
+- **A task's first box fails with an auth error**: log in once in a box ([Getting started, step 3](#3-log-in-to-claude-once-inside-a-box)).
 - **Stale box name already running**: `abox ps`, then `abox stop <box>`;
   a crashed orchestrator can leave a box behind, and `--resume` reuses the next attempt
   number, not the same name.
