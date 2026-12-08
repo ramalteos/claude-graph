@@ -12,7 +12,8 @@ from claude_graph.review import LOGIN
 DEFAULT_ENGINE = "container"  # Apple `container`; CLAUDE_BOX_ENGINE semantics
 
 DEFAULT_MODELS = {
-    role: "opus" for role in ("pm", "architect", "coder", "qa", "reviewer", "planner", "fold")
+    role: "opus"
+    for role in ("pm", "architect", "coder", "qa", "reviewer", "planner", "fold", "followups")
 }
 DEFAULT_EFFORT = "xhigh"
 
@@ -27,6 +28,8 @@ class Settings:
     review_bots: tuple[str, ...] = ("alteos-dave-ai",)
     review_asks: int = 3
     project_start: str = "straight"  # "gated": a new project's tasks wait for `promote`
+    # A straight project promotes at most this many drafted follow-ups per run.
+    follow_ups_per_run: int = 2
 
     def model(self, role: str) -> str:
         return self.models.get(role, DEFAULT_MODELS[role])
@@ -64,10 +67,16 @@ def find_claude_box() -> Path | None:
     return None
 
 
+def _per_run(value: object) -> int:
+    ok = isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 20
+    return value if ok else Settings.follow_ups_per_run  # type: ignore[return-value]
+
+
 def load_settings(repo: Path) -> Settings:
     """`<repo>/claude-graph.toml`, else `~/.config/claude-graph/config.toml`, else defaults.
     Shape: `[models] coder = "sonnet"`, `[efforts] qa = "low"`, `[slack] channel = "..."`,
-    `[review] bots = ["alteos-dave-ai"]`, `asks = 3`, `[project] start = "gated"`.
+    `[review] bots = ["alteos-dave-ai"]`, `asks = 3`, `[project] start = "gated"`,
+    `follow_ups_per_run = 2`.
     """
     for path in (repo / "claude-graph.toml", Path.home() / ".config/claude-graph/config.toml"):
         if path.is_file():
@@ -91,5 +100,6 @@ def load_settings(repo: Path) -> Settings:
                 project_start="gated"
                 if data.get("project", {}).get("start") == "gated"
                 else "straight",
+                follow_ups_per_run=_per_run(data.get("project", {}).get("follow_ups_per_run")),
             )
     return Settings()

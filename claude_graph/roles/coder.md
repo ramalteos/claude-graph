@@ -68,5 +68,5 @@ Rate the change by the worst thing it touches; the host labels the pull request
 ## Report
 
 ```json
-{"summary": "<what changed, which commits, what was NOT done and why>", "pr_title": "<commit-style subject>", "pr_body": "<the body above, newlines as \\n>", "risk": "<low|medium|high>"}
+{"summary": "<what changed, which commits, what was NOT done and why>", "pr_title": "<commit-style subject>", "pr_body": "<the body above, newlines as \\n>", "risk": "<low|medium|high>", "follow_ups": ["<what, file:line, why>"]}
 ```

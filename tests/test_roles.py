@@ -220,4 +220,11 @@ def test_user_prompt_stays_graph_only():
 def test_project_roles_have_model_defaults():
     from claude_graph.config import Settings
 
-    assert [Settings().model(r) for r in PROJECT_ROLES] == ["opus", "opus"]
+    assert [Settings().model(r) for r in PROJECT_ROLES] == ["opus"] * len(PROJECT_ROLES)
+
+
+def test_the_followups_role_is_a_project_role_and_builders_learn_where_follow_ups_go():
+    assert "followups" in PROJECT_ROLES
+    assert "decisions" in system_prompt("followups")
+    for role in ("coder", "qa", "reviewer"):
+        assert "follow_ups" in system_prompt(role)

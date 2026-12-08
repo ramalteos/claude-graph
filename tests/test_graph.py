@@ -882,3 +882,12 @@ def test_a_refusal_over_threads_since_resolved_gets_one_ask_past_the_cap():
     once = Settings(review_bots=DAVE, review_asks=1)
     final, _ = run(ONE_ROUND, settings=once, github=gh, publish=True)
     assert len(gh.asked) == 2 and "alteos-dave-ai approved PR #7" in final["bot_review"]
+
+
+def test_follow_ups_the_builders_report_are_kept():
+    from fake_runner import report, result
+
+    coded = result(report({"summary": "CODED-IT", "follow_ups": ["Guard the sweep (a.ts:3)"]}))
+    passed = result(report({"passed": True, "report": "ok", "follow_ups": ["Log it (b.ts:9)"]}))
+    final, _ = run({"architect": [PLAN], "coder": [coded], "qa": [passed], "reviewer": [APPROVE]})
+    assert final["follow_ups"] == ["Guard the sweep (a.ts:3)", "Log it (b.ts:9)"]

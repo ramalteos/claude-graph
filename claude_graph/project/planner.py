@@ -22,7 +22,14 @@ from claude_graph.project.record import (
     split_question,
     unanswered,
 )
-from claude_graph.reports import FoldedTask, FoldReport, PlannerReport, parse_report
+from claude_graph.reports import (
+    FoldedTask,
+    FoldReport,
+    FollowUpDecision,
+    FollowUpsReport,
+    PlannerReport,
+    parse_report,
+)
 from claude_graph.roles import system_prompt
 
 _UNSTARTED = frozenset({"draft", "ready"})
@@ -39,6 +46,17 @@ class PlanError(Exception):
 
 class FoldError(Exception):
     pass
+
+
+class FollowUpError(Exception):
+    """The followups box gave no usable report, twice."""
+
+
+@dataclass
+class FollowUpsOutcome:
+    tasks: list[TaskRecord]  # the whole new task list, validated
+    seen: list[list[str]]  # every task's follow_ups as the box saw them
+    boxes: int  # boxes run (1 or 2)
 
 
 @dataclass
@@ -296,3 +314,131 @@ def _answered(q: str) -> bool:
 
 def _open(questions: list[str]) -> list[str]:
     return [q for q in questions if not _answered(q)]
+
+
+# --- follow-ups --------------------------------------------------------------------------
+
+FOLLOW_SEP = ANSWER_SEP  # "<what> --- <what became of it>"
+
+
+def pending_follow_ups(task: TaskRecord) -> list[tuple[int, str]]:
+    """A task's follow-ups nobody has decided yet, numbered from 1 as in its list."""
+    return [(n, f) for n, f in enumerate(task.follow_ups, 1) if FOLLOW_SEP not in f]
+
+
+def follow_ups_prompt(record: ProjectRecord, repos: dict[str, str]) -> str:
+    parts = [f"# Project {record.slug}: {record.title}", "", record.description, "", "## Tasks"]
+    for task in record.tasks:
+        parts += ["", *_task_lines(task)]
+    parts += ["", "## Follow-ups to decide"]
+    for task in record.tasks:
+        if task.status == "cancelled":
+            continue
+        parts += [f"- {task.id} entry {n}: {text}" for n, text in pending_follow_ups(task)]
+    parts += ["", "## Repositories", "", _repo_lines(repos)]
+    return "\n".join(parts)
+
+
+def collect_follow_ups(
+    runner: BoxRunner,
+    settings: Settings,
+    *,
+    record: ProjectRecord,
+    repos: dict[str, str],
+    root: Path,
+) -> FollowUpsOutcome:
+    seen = [list(t.follow_ups) for t in record.tasks]
+    base = follow_ups_prompt(record, repos)
+    errors: list[str] = []
+    for n in (1, 2):
+        res = _run_box(
+            runner,
+            settings,
+            role="followups",
+            task_id=record.slug[:33],
+            attempt=record.followup_runs + n,
+            root=root,
+            prompt=base if n == 1 else _rejected(base, errors),
+        )
+        failed = _failure(res, "followups")
+        report = None if failed else parse_report(res.result_text, FollowUpsReport)
+        if report is None:
+            errors = [failed or _UNPARSEABLE]
+            continue
+        tasks, errors = apply_follow_ups(record, report)
+        errors += validate(tasks, repos)
+        if not errors:
+            return FollowUpsOutcome(tasks=tasks, seen=seen, boxes=n)
+    raise FollowUpError("; ".join(errors))
+
+
+def apply_follow_ups(
+    record: ProjectRecord, report: FollowUpsReport
+) -> tuple[list[TaskRecord], list[str]]:
+    """The record's tasks with each decision applied, on a copy, and what did not fit. A drafted
+    task is a draft that names its source; an added entry goes into a task not started yet."""
+    tasks = copy.deepcopy(record.tasks)
+    by_id = {t.id: t for t in tasks}
+    errors: list[str] = []
+    for d in report.decisions:
+        source = by_id.get(d.task)
+        where = f"{d.task} entry {d.entry}"
+        if source is None:
+            errors.append(f"followups: unknown task {d.task}")
+            continue
+        if not 1 <= d.entry <= len(source.follow_ups):
+            errors.append(f"followups: {d.task} has no entry {d.entry}")
+            continue
+        text = source.follow_ups[d.entry - 1]
+        if FOLLOW_SEP in text:
+            errors.append(f"followups: {where} is already decided")
+            continue
+        mark = _follow_up_mark(d, text, by_id, tasks, errors)
+        if mark:
+            source.follow_ups[d.entry - 1] = f"{text}{FOLLOW_SEP}{mark}"
+    return tasks, errors
+
+
+def _follow_up_mark(
+    d: FollowUpDecision,
+    text: str,
+    by_id: dict[str, TaskRecord],
+    tasks: list[TaskRecord],
+    errors: list[str],
+) -> str:
+    where = f"{d.task} entry {d.entry}"
+    if d.action == "skip":
+        if not d.why.strip():
+            errors.append(f"followups: skipping {where} needs why")
+            return ""
+        return f"skipped: {d.why.strip()}"
+    if d.action == "add":
+        into = by_id.get(d.into)
+        if into is None:
+            errors.append(f"followups: unknown task {d.into or '(none)'} to add {where} to")
+            return ""
+        if into.status not in _UNSTARTED:
+            errors.append(f"followups: {d.into} has started; add only to a draft or ready task")
+            return ""
+        into.context = f"{into.context}\n\nFollow-up from {d.task}: {text}".strip()
+        return f"added to {d.into}"
+    if d.new_task is None:
+        errors.append(f"followups: drafting {where} needs new_task")
+        return ""
+    if d.new_task.id in by_id:
+        errors.append(f"followups: {d.new_task.id} exists; a drafted task needs a new id")
+        return ""
+    new = TaskRecord(
+        id=d.new_task.id,
+        title=d.new_task.title,
+        description=d.new_task.description,
+        target_repo=d.new_task.target_repo,
+        context=d.new_task.context,
+        acceptance_criteria=list(d.new_task.acceptance_criteria),
+        depends_on=list(d.new_task.depends_on),
+        open_questions=list(d.new_task.open_questions),
+        follow_up_of=d.task,
+    )
+    tasks.append(new)
+    by_id[new.id] = new
+    return f"drafted {new.id}"

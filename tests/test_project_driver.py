@@ -1,3 +1,4 @@
+import copy
 import fcntl
 import os
 import subprocess
@@ -24,7 +25,7 @@ from claude_graph.project.driver import (
     graph_id,
     merge_sweep,
 )
-from claude_graph.project.panel import answer_question, promote_task, task_doc_path
+from claude_graph.project.panel import answer_question, promote_task, task_doc_path, update_project
 from claude_graph.project.planner import PlanError
 from claude_graph.project.record import (
     load_record,
@@ -910,3 +911,67 @@ def test_a_failed_check_does_not_stop_the_merge_sweep(world):
 
     assert merge_sweep(world.state, limited) == []
     assert world.load(rec.slug).task("t1").status == "in-review"
+
+
+def test_follow_ups_the_builders_list_are_collected_at_the_end_of_the_run(world):
+    s = happy("one")
+    s["coder"] = [
+        result(report({"summary": "CODED-IT", "follow_ups": ["Guard the sweep (a.ts:3)"]}))
+    ]
+    s["qa"] = [result(report({"passed": True, "report": "ok", "follow_ups": ["Log it (b.ts:9)"]}))]
+    d, rec, _, _ = world.make(task("t1"), task_scripts=s, gated=True)
+    promote_task(world.state, rec.slug, "t1")
+    d.planner_runner.scripts["followups"] = [
+        result(
+            report(
+                {
+                    "decisions": [
+                        {
+                            "task": "t1",
+                            "entry": 1,
+                            "action": "draft",
+                            "new_task": {
+                                "id": "t2",
+                                "title": "Guard",
+                                "description": "d",
+                                "target_repo": "api",
+                                "context": "c",
+                                "acceptance_criteria": ["a"],
+                            },
+                        },
+                        {"task": "t1", "entry": 2, "action": "skip", "why": "logged on main"},
+                    ]
+                }
+            )
+        )
+    ]
+    d.run(rec.slug)
+    after = world.load(rec.slug)
+    assert after.task("t1").follow_ups == [
+        "Guard the sweep (a.ts:3) --- drafted t2",
+        "Log it (b.ts:9) --- skipped: logged on main",
+    ]
+    assert (after.task("t2").status, after.task("t2").follow_up_of) == ("draft", "t1")
+    doc = task_doc_path(Path(rec.panel), rec.slug, "t1")
+    assert "drafted t2" in str(okf.get(str(doc), "follow_ups"))
+    boxes = d.planner_runner.roles().count("followups")
+    d.run(rec.slug)
+    assert d.planner_runner.roles().count("followups") == boxes == 1, "nothing left to collect"
+
+
+def test_a_straight_project_promotes_a_few_follow_ups_per_run(world, monkeypatch):
+    d, rec, _, _ = world.make(task("t1"), task_scripts=happy("one"))
+    d.run(rec.slug)
+
+    def drafts(r):
+        for n in (2, 3, 4):
+            t = copy.deepcopy(r.task("t1"))
+            t.id, t.status, t.follow_up_of, t.pr_url, t.pr_number = f"t{n}", "draft", "t1", "", 0
+            t.graph_task, t.graph_status, t.branch, t.depends_on, t.follow_ups = "", "", "", [], []
+            r.tasks.append(t)
+
+    update_project(world.state, rec.slug, drafts)
+    monkeypatch.setattr(Driver, "_run_task", lambda self, slug, task_id, cap: None)
+    d.run(rec.slug)
+    statuses = [world.load(rec.slug).task(f"t{n}").status for n in (2, 3, 4)]
+    assert sorted(statuses) == ["draft", "ready", "ready"], statuses

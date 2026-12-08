@@ -236,6 +236,12 @@ a PR comment, `@<bot> review`, and asked again until it approves the head: at mo
   a valid point, replies `Fixed in <sha>: …` and resolves the thread. A point it declines
   gets the evidence in a reply, and the coder resolves that thread too. Only a question for
   the repository owner stays open, and nothing waits on it.
+- **Follow-ups become work.** The coder, qa and reviewer list work they find outside their
+  task in their report's `follow_ups`; the task keeps the list. At the end of a `do` run that
+  leaves an entry undecided, one `followups` box drafts a task for each, adds it to a task not
+  started yet, or skips it, and the entry is marked ` --- drafted t5`, ` --- added to t3` or
+  ` --- skipped: <why>`. A drafted task carries `follow_up_of`; a straight project promotes
+  at most `[project] follow_ups_per_run` of them per run (default 2).
 - **Threads left open.** alteos-dave-ai approves nothing while a thread is unresolved. When
   its latest review of the head says so, each open thread an agent already answered (or
   that is outdated) goes to the coder once, as `open thread <id>`: it resolves what its

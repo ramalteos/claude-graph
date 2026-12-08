@@ -29,17 +29,20 @@ class CoderReport(_Report):
     pr_title: str = ""  # commit-style, follows the repo's commitlint; empty = use the request
     pr_body: str = ""  # short, with a checklist; empty = use the spec
     risk: str = ""  # low | medium | high; anything else is ignored
+    follow_ups: list[str] = []  # work found outside the task: what, file:line, why
 
 
 class QaReport(_Report):
     passed: bool
     report: str
+    follow_ups: list[str] = []
 
 
 class ReviewReport(_Report):
     verdict: Literal["approve", "changes", "redesign"]
     risk: str = ""  # set only to correct the coder's level
     notes: str
+    follow_ups: list[str] = []
 
 
 _OPEN = re.compile(r"```json\b", re.IGNORECASE)
@@ -111,6 +114,19 @@ class FoldedTask(_Report):
     cancelled: bool = False
     reason: str = ""
     note: str = ""
+
+
+class FollowUpDecision(_Report):
+    task: str  # the task whose follow_ups holds the entry
+    entry: int  # 1-based, in that task's follow_ups
+    action: Literal["draft", "add", "skip"]
+    into: str = ""  # add: the draft or ready task that takes it
+    why: str = ""  # skip: the reason
+    new_task: PlannedTask | None = None  # draft: the task, under a new id
+
+
+class FollowUpsReport(_Report):
+    decisions: list[FollowUpDecision]
 
 
 class FoldReport(_Report):

@@ -1,6 +1,13 @@
 import json
 
-from claude_graph.reports import ArchitectReport, QaReport, ReviewReport, parse_report
+from claude_graph.reports import (
+    ArchitectReport,
+    CoderReport,
+    FollowUpsReport,
+    QaReport,
+    ReviewReport,
+    parse_report,
+)
 
 
 def fenced(body: str, lang: str = "json") -> str:
@@ -141,3 +148,25 @@ def test_planner_report_is_strict():
     bad = base | {"tasks": [task | {"depends_on": "t1"}]}
     assert parse_report(fenced(json.dumps(bad)), PlannerReport) is None
     assert parse_report(fenced(json.dumps(base)), PlannerReport) is None
+
+
+def test_builders_may_list_follow_ups():
+    for model, payload in (
+        (CoderReport, {"summary": "s"}),
+        (QaReport, {"passed": True, "report": "r"}),
+        (ReviewReport, {"verdict": "approve", "notes": "n"}),
+    ):
+        text = (
+            "```json\n"
+            + json.dumps({**payload, "follow_ups": ["Guard the sweep (a.ts:3)"]})
+            + "\n```"
+        )
+        assert parse_report(text, model).follow_ups == ["Guard the sweep (a.ts:3)"]
+        assert parse_report("```json\n" + json.dumps(payload) + "\n```", model).follow_ups == []
+
+
+def test_a_follow_up_decision_names_its_action():
+    ok = {"decisions": [{"task": "t1", "entry": 1, "action": "skip", "why": "done on main"}]}
+    assert FollowUpsReport.model_validate(ok).decisions[0].action == "skip"
+    bad = {"decisions": [{"task": "t1", "entry": 1, "action": "build"}]}
+    assert parse_report("```json\n" + json.dumps(bad) + "\n```", FollowUpsReport) is None

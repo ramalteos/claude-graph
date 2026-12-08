@@ -24,5 +24,5 @@ coder can act without re-discovering it.
 ## Report
 
 ```json
-{"passed": true, "report": "<commands run, results, findings with file:line>"}
+{"passed": true, "report": "<commands run, results, findings with file:line>", "follow_ups": ["<what, file:line, why>"]}
 ```

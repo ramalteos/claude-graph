@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,7 +26,16 @@ from claude_graph.project.plan import (
     same_repo_base,
     topo_order,
 )
-from claude_graph.project.planner import FoldError, fold_project, list_repos, plan_project
+from claude_graph.project.planner import (
+    FOLLOW_SEP,
+    FoldError,
+    FollowUpError,
+    collect_follow_ups,
+    fold_project,
+    list_repos,
+    pending_follow_ups,
+    plan_project,
+)
 from claude_graph.project.record import (
     ANSWERED,
     FINISHED,
@@ -233,6 +242,9 @@ class Driver:
     review_dir: Path | None = None
     review_poll_s: float = 30
 
+    # drafted follow-ups promoted in this run; run() resets it
+    _follow_ups_promoted: int = field(default=0, init=False, repr=False)
+
     def create(
         self, request: str, panel: Path, gated: bool, max_iterations: int | None
     ) -> ProjectRecord:
@@ -286,6 +298,7 @@ class Driver:
     def run(self, slug: str, max_iterations: int | None = None, gated: bool | None = None) -> int:
         """Build every runnable task, then print the summary and return the exit code."""
         self._load(slug)
+        self._follow_ups_promoted = 0  # per run: see _promote
         pid_file = pid_path(self.state, slug)
         self._claim(slug, pid_file)
         try:
@@ -314,6 +327,7 @@ class Driver:
                     continue
                 self._run_task(slug, task.id, max_iterations)
                 tried.add(task.id)
+            self.collect_follow_ups(slug)
             record = self._load(slug)
             print(summary(record))
             return _exit_code(record)
@@ -346,6 +360,41 @@ class Driver:
         for line in outcome.lines:
             self.say(line)
         return True
+
+    def collect_follow_ups(self, slug: str) -> None:
+        """Decide the follow-ups the builders listed: draft a task, add the entry to an
+        unstarted one, or skip it. The box runs outside the lock; its outcome lands only if no
+        task's follow-ups or status moved meanwhile, else the next run decides again."""
+        record = self._load(slug)
+        if not any(pending_follow_ups(t) for t in record.tasks if t.status != "cancelled"):
+            return
+        before = [(t.id, t.status) for t in record.tasks]
+        try:
+            outcome = collect_follow_ups(
+                self.planner_runner,
+                self.settings_for(self.repos_root),
+                record=record,
+                repos=list_repos(self.repos_root),
+                root=self.repos_root,
+            )
+        except FollowUpError as e:
+            self.say(f"follow-ups not collected: {e}; the next run decides them")
+            return
+
+        def change(rec: ProjectRecord) -> None:
+            rec.followup_runs += outcome.boxes
+            same = [(t.id, t.status) for t in rec.tasks] == before
+            if same and [list(t.follow_ups) for t in rec.tasks] == outcome.seen:
+                rec.tasks = outcome.tasks
+
+        update_project(self.state, slug, change)
+        drafted = sum(
+            f.split(FOLLOW_SEP, 1)[1].startswith("drafted ")
+            for t in outcome.tasks
+            for f in t.follow_ups
+            if FOLLOW_SEP in f
+        )
+        self.say(f"follow-ups collected: {drafted} drafted")
 
     def finish_or_continue(
         self, slug: str, tried: set[str], max_iterations: int | None = None
@@ -417,9 +466,16 @@ class Driver:
         if record.gated or not any(_promotable(record, t) for t in record.tasks):
             return
 
+        cap = self.settings_for(self.repos_root).follow_ups_per_run
+
         def change(rec: ProjectRecord) -> None:
-            ready = [t for t in rec.tasks if not rec.gated and _promotable(rec, t)]
-            for task in ready:
+            for task in rec.tasks:
+                if rec.gated or not _promotable(rec, task):
+                    continue
+                if task.follow_up_of:  # a review can leave a dozen: a few per run
+                    if self._follow_ups_promoted >= cap:
+                        continue
+                    self._follow_ups_promoted += 1
                 task.status = "ready"
 
         update_project(self.state, slug, change)
@@ -575,6 +631,11 @@ class Driver:
                     setattr(task, key, values[key])
             task.graph_status = graph_status
             task.status = board
+            known = {f.split(FOLLOW_SEP, 1)[0] for f in task.follow_ups}
+            for item in values.get("follow_ups") or []:
+                if item not in known:
+                    task.follow_ups.append(item)
+                    known.add(item)
             task.blocked_reason = reason
             if board == "in-review":
                 task.result = f"PR {values.get('pr_url', '')}, approved by the reviewer"

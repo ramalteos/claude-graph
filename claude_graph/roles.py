@@ -11,7 +11,7 @@ from claude_graph.state import TaskState
 ROLES_DIR = Path(__file__).parent / "roles"
 ROLE_NAMES = ("pm", "architect", "coder", "qa", "reviewer")
 # Project roles run outside the graph, read-only and without a worktree: persona only.
-PROJECT_ROLES = ("planner", "fold")
+PROJECT_ROLES = ("planner", "fold", "followups")
 
 
 # How each role signs on GitHub: `<login>-<agent>`, the way other agents on these repos sign.

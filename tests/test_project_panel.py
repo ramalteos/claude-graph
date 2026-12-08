@@ -28,6 +28,8 @@ KEYS_TASK = [
     "depends_on",
     "acceptance_criteria",
     "open_questions",
+    "follow_ups",
+    "follow_up_of",
     "pr",
     "branch",
     "graph_task",

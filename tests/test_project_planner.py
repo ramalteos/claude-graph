@@ -5,14 +5,17 @@ import pytest
 from claude_graph.config import Settings
 from claude_graph.project.planner import (
     FoldError,
+    FollowUpError,
     PlanError,
     apply_fold,
+    apply_follow_ups,
+    collect_follow_ups,
     fold_project,
     list_repos,
     plan_project,
 )
 from claude_graph.project.record import Objective, ProjectRecord, TaskRecord
-from claude_graph.reports import FoldReport, PlannerReport
+from claude_graph.reports import FoldReport, FollowUpsReport, PlannerReport
 from claude_graph.roles import system_prompt
 from fake_runner import FakeRunner, report, result
 
@@ -278,3 +281,91 @@ def test_fold_error_after_two_failures(root):
         fold(runner, record, root)
     assert "exit 1" in runner.calls[1]["prompt"]
     assert record.tasks[0].open_questions == ["Q1: which repo? --- infra"]
+
+
+FOLLOW = ["Guard the sweep (sync.ts:12)", "Log the parked row (job.ts:155)", "Rename x"]
+
+
+def with_follow_ups(*tasks):
+    src = task("t1", status="in-review")
+    src.follow_ups = list(FOLLOW)
+    return project(src, *tasks)
+
+
+def new_task(id="t3", deps=("t1",)):
+    return {
+        "id": id,
+        "title": "Guard",
+        "description": "d",
+        "target_repo": "api",
+        "context": "c",
+        "acceptance_criteria": ["a"],
+        "depends_on": list(deps),
+    }
+
+
+def decisions(*items):
+    return FollowUpsReport.model_validate({"decisions": list(items)})
+
+
+def test_follow_ups_are_drafted_added_or_skipped_and_marked():
+    rec = with_follow_ups(task("t2"))
+    tasks, errors = apply_follow_ups(
+        rec,
+        decisions(
+            {"task": "t1", "entry": 1, "action": "draft", "new_task": new_task()},
+            {"task": "t1", "entry": 2, "action": "add", "into": "t2"},
+            {"task": "t1", "entry": 3, "action": "skip", "why": "done on main"},
+        ),
+    )
+    assert errors == []
+    by = {t.id: t for t in tasks}
+    assert by["t1"].follow_ups == [
+        "Guard the sweep (sync.ts:12) --- drafted t3",
+        "Log the parked row (job.ts:155) --- added to t2",
+        "Rename x --- skipped: done on main",
+    ]
+    assert (by["t3"].status, by["t3"].follow_up_of, by["t3"].depends_on) == ("draft", "t1", ["t1"])
+    assert "Log the parked row (job.ts:155)" in by["t2"].context
+
+
+@pytest.mark.parametrize(
+    "decision, error",
+    [
+        ({"task": "t9", "entry": 1, "action": "skip", "why": "x"}, "unknown task t9"),
+        ({"task": "t1", "entry": 4, "action": "skip", "why": "x"}, "no entry 4"),
+        ({"task": "t1", "entry": 1, "action": "add", "into": "t1"}, "has started"),
+        ({"task": "t1", "entry": 1, "action": "draft", "new_task": new_task("t2")}, "t2 exists"),
+        ({"task": "t1", "entry": 1, "action": "draft"}, "needs new_task"),
+        ({"task": "t1", "entry": 1, "action": "skip"}, "needs why"),
+    ],
+)
+def test_a_follow_up_decision_that_does_not_fit_is_an_error(decision, error):
+    _, errors = apply_follow_ups(with_follow_ups(task("t2")), decisions(decision))
+    assert any(error in e for e in errors), errors
+
+
+def test_a_marked_entry_is_not_decided_again():
+    rec = with_follow_ups()
+    rec.tasks[0].follow_ups[0] += " --- skipped: done"
+    _, errors = apply_follow_ups(
+        rec, decisions({"task": "t1", "entry": 1, "action": "skip", "why": "y"})
+    )
+    assert any("already" in e for e in errors)
+
+
+def test_collect_retries_once_with_the_errors(root):
+    bad = result(report({"decisions": [{"task": "t9", "entry": 1, "action": "skip", "why": "x"}]}))
+    good = result(report({"decisions": [{"task": "t1", "entry": 1, "action": "skip", "why": "x"}]}))
+    runner = FakeRunner({"followups": [bad, good]})
+    out = collect_follow_ups(runner, Settings(), record=with_follow_ups(), repos=REPOS, root=root)
+    assert out.boxes == 2 and "unknown task t9" in runner.calls[1]["prompt"]
+    assert out.tasks[0].follow_ups[0].endswith(" --- skipped: x")
+    with pytest.raises(FollowUpError):
+        collect_follow_ups(
+            FakeRunner({"followups": [bad, bad]}),
+            Settings(),
+            record=with_follow_ups(),
+            repos=REPOS,
+            root=root,
+        )

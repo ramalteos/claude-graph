@@ -264,6 +264,8 @@ class _Nodes:
                 update["pr_body"] = report.pr_body
             if report.risk in RISK_LABELS:
                 update["risk"] = report.risk
+            if report.follow_ups:
+                update["follow_ups"] = list(report.follow_ups)
         else:
             update["coder_summary"] = _tail(res.result_text)
         return update
@@ -308,6 +310,8 @@ class _Nodes:
         update = self._update(state, "qa", attempt, res, report is not None)
         if report:
             update["qa_passed"], update["qa_report"] = report.passed, report.report
+            if report.follow_ups:
+                update["follow_ups"] = list(report.follow_ups)
         else:
             update["qa_passed"] = False
             update["qa_report"] = (
@@ -325,6 +329,8 @@ class _Nodes:
         update = self._update(state, "reviewer", attempt, res, report is not None)
         if report:
             update["review_verdict"], update["review_notes"] = report.verdict, report.notes
+            if report.follow_ups:
+                update["follow_ups"] = list(report.follow_ups)
             if report.risk in RISK_LABELS and report.risk != state.get("risk"):
                 update["risk"] = report.risk
                 if self.github is not None and state.get("pr_number"):

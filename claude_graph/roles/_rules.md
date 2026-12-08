@@ -20,6 +20,10 @@ report.
   does and why, its risks, how it was tested, and steps the change itself needs before
   merge. Leave out everything else: commit trailers (`Co-Authored-By`, `Signed-off-by`),
   attribution, task or agent metadata, reminders of rules the diff does not break.
+- Work you find outside this task (a bug next door, a gap a reviewer raised, a clean-up that
+  would widen the change) goes into your report's `follow_ups` list, one entry each: what,
+  where (`file:line`) and why it matters. Saying it only in a PR comment loses it: nobody
+  reads those again once the task is done. Leave the list out when there is none.
 - Time is bounded. If you cannot finish, commit what is coherent, leave the tree clean, and
   report what remains.
 - Your final message ends with exactly one fenced ```json block in your role's schema, and

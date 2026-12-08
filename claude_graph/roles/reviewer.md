@@ -31,5 +31,5 @@ in `risk`; the host relabels. Leave it out to keep it.
 ## Report
 
 ```json
-{"verdict": "approve", "notes": "<findings; for changes or redesign, every item the next role must act on>", "risk": "<only to correct the label: low|medium|high>"}
+{"verdict": "approve", "notes": "<findings; for changes or redesign, every item the next role must act on>", "risk": "<only to correct the label: low|medium|high>", "follow_ups": ["<what, file:line, why>"]}
 ```

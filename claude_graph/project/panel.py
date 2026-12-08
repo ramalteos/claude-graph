@@ -215,6 +215,8 @@ def _task_doc(record: ProjectRecord, task: TaskRecord) -> str:
         "depends_on": [_task_path(record.slug, d) for d in task.depends_on],
         "acceptance_criteria": task.acceptance_criteria,
         "open_questions": task.open_questions,
+        "follow_ups": task.follow_ups,
+        "follow_up_of": _task_path(record.slug, task.follow_up_of) if task.follow_up_of else "",
         "pr": [task.pr_url] if task.pr_url else [],
         "branch": task.branch,
         "graph_task": task.graph_task,

@@ -40,6 +40,8 @@ class TaskRecord:
     notes: list[str] = field(default_factory=list)
     result: str = ""
     updated: str = ""
+    follow_ups: list[str] = field(default_factory=list)  # "<what> --- <what became of it>"
+    follow_up_of: str = ""  # the task whose follow-up this was drafted from
 
 
 @dataclass
@@ -67,6 +69,7 @@ class ProjectRecord:
     created: str = ""
     updated: str = ""
     fold_runs: int = 0
+    followup_runs: int = 0
 
     def task(self, task_id: str) -> TaskRecord:
         for t in self.tasks:

@@ -66,3 +66,13 @@ def test_project_start_setting(tmp_path):
     assert load_settings(tmp_path).project_start == "straight"
     (tmp_path / "claude-graph.toml").write_text("")
     assert load_settings(tmp_path).project_start == "straight"
+
+
+def test_follow_ups_per_run_setting(tmp_path):
+    from claude_graph.config import load_settings
+
+    assert load_settings(tmp_path).follow_ups_per_run == 2
+    (tmp_path / "claude-graph.toml").write_text("[project]\nfollow_ups_per_run = 0\n")
+    assert load_settings(tmp_path).follow_ups_per_run == 0
+    (tmp_path / "claude-graph.toml").write_text('[project]\nfollow_ups_per_run = "lots"\n')
+    assert load_settings(tmp_path).follow_ups_per_run == 2
