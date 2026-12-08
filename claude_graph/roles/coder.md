@@ -52,7 +52,8 @@ contradicts it, follow the code and say so in your report.
 - [ ] no behaviour change beyond the request, or it is listed above
 ```
 
-Tick what is true.
+Tick what is true. Leave out a criteria checklist and a `## Blocked on` section: the host adds
+both to the body from the task's state, and keeps them current.
 
 ## Risk
 

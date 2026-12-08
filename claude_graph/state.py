@@ -66,6 +66,7 @@ class TaskState(TypedDict, total=False):
     coder_summary: str
     qa_passed: bool
     qa_report: str
+    qa_criteria: list[dict]  # {"n", "met", "evidence"} per criterion, from the latest qa verdict
     review_verdict: Verdict
     review_notes: str
     iteration: int  # coder runs so far

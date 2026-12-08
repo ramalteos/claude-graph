@@ -32,9 +32,16 @@ class CoderReport(_Report):
     follow_ups: list[str] = []  # work found outside the task: what, file:line, why
 
 
+class CriterionResult(_Report):
+    n: int  # 1-based, in the task's acceptance_criteria order
+    met: bool
+    evidence: str = ""  # met: the CI job or file:line that proves it; unmet: why not
+
+
 class QaReport(_Report):
     passed: bool
     report: str
+    criteria: list[CriterionResult] = []
     follow_ups: list[str] = []
 
 

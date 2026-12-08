@@ -170,3 +170,22 @@ def test_a_follow_up_decision_names_its_action():
     assert FollowUpsReport.model_validate(ok).decisions[0].action == "skip"
     bad = {"decisions": [{"task": "t1", "entry": 1, "action": "build"}]}
     assert parse_report("```json\n" + json.dumps(bad) + "\n```", FollowUpsReport) is None
+
+
+def test_qa_reports_each_criterion_it_checked():
+    text = (
+        "```json\n"
+        + json.dumps(
+            {
+                "passed": True,
+                "report": "r",
+                "criteria": [
+                    {"n": 1, "met": True, "evidence": "unit-tests"},
+                    {"n": 2, "met": False, "evidence": "no doc"},
+                ],
+            }
+        )
+        + "\n```"
+    )
+    report = parse_report(text, QaReport)
+    assert [(c.n, c.met) for c in report.criteria] == [(1, True), (2, False)]

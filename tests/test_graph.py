@@ -344,6 +344,8 @@ def test_publish_pushes_opens_a_draft_pr_and_hands_ci_to_qa():
         "push",
         "ensure_pr",
         "wait_checks",
+        "update_pr",  # the body, with what CI left open
+        "update_pr",  # the body, with the criteria qa verified
         "mark_ready",
         "bot_present",
         "review_scan",
@@ -437,8 +439,7 @@ def test_publish_uses_the_coder_pr_title_and_body_and_updates_them_each_run():
     assert (
         gh.titles[0] == "feat(x): add y [DPT-0]" and gh.titles[-1] == "feat(x): add y and z [DPT-0]"
     )
-    assert gh.bodies[-1] == "## What\n- y\n- z"
-    assert gh.calls.count("update_pr") == 1  # the second run edits the existing PR
+    assert gh.bodies[-1].startswith("## What\n- y\n- z")
 
 
 def test_publish_falls_back_to_the_request_when_the_coder_gave_no_title():
@@ -813,7 +814,7 @@ def test_publish_appends_depends_on():
         publish=True,
         depends_on_prs=["https://github.com/o/infra/pull/3"],
     )
-    assert gh.bodies[0].endswith("## Depends on\n\n- https://github.com/o/infra/pull/3")
+    assert "## Depends on\n\n- https://github.com/o/infra/pull/3" in gh.bodies[0]
 
 
 def test_initial_state_without_project_fields_is_unchanged():
@@ -891,3 +892,35 @@ def test_follow_ups_the_builders_report_are_kept():
     passed = result(report({"passed": True, "report": "ok", "follow_ups": ["Log it (b.ts:9)"]}))
     final, _ = run({"architect": [PLAN], "coder": [coded], "qa": [passed], "reviewer": [APPROVE]})
     assert final["follow_ups"] == ["Guard the sweep (a.ts:3)", "Log it (b.ts:9)"]
+
+
+def test_the_host_keeps_the_pr_bodys_criteria_and_blockers_current():
+    from fake_github import FakeGitHub
+
+    from fake_runner import report, result
+
+    verified = result(
+        report(
+            {
+                "passed": True,
+                "report": "ok",
+                "criteria": [
+                    {"n": 1, "met": True, "evidence": "unit-tests (1)"},
+                    {"n": 2, "met": True, "evidence": "README.md:12"},
+                ],
+            }
+        )
+    )
+    gh = FakeGitHub(checks=("fail", "integration: fail https://ci/2"))
+    run(
+        {"architect": [PLAN], "coder": [CODED], "qa": [verified], "reviewer": [APPROVE]},
+        github=gh,
+        publish=True,
+    )
+    after_publish, after_qa = gh.bodies[-2], gh.bodies[-1]
+    assert "- [ ] 1. AC-ONE" in after_publish and "CI `integration` failed" in after_publish
+    assert (
+        "- [x] 1. AC-ONE (unit-tests (1))" in after_qa
+        and "- [x] 2. AC-TWO (README.md:12)" in after_qa
+    )
+    assert after_qa.startswith("## Blocked on"), "the CI failure still stands after qa"

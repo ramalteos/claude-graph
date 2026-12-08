@@ -23,6 +23,11 @@ coder can act without re-discovering it.
 
 ## Report
 
+`criteria` holds one entry per acceptance criterion, numbered as in your brief: `met` only
+with evidence (a CI job, a test, `file:line`); otherwise `met: false` and in `evidence` what
+is missing. The host ticks the PR's criteria checklist from it and lists the unmet ones under
+`## Blocked on`; do not edit the PR body yourself.
+
 ```json
-{"passed": true, "report": "<commands run, results, findings with file:line>", "follow_ups": ["<what, file:line, why>"]}
+{"passed": true, "report": "<commands run, results, findings with file:line>", "criteria": [{"n": 1, "met": true, "evidence": "<the CI job or file:line that proves it>"}], "follow_ups": ["<what, file:line, why>"]}
 ```

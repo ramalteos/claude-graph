@@ -14,6 +14,7 @@ from langgraph.graph.state import CompiledStateGraph
 from claude_graph.boxes import BRANCH_PREFIX, BoxResult, BoxRunner
 from claude_graph.config import Settings, state_dir
 from claude_graph.github import RISK_LABELS, GitHub, PublishError
+from claude_graph.prbody import render_pr_body
 from claude_graph.reports import (
     ArchitectReport,
     CoderReport,
@@ -135,6 +136,21 @@ def after_bots(state: TaskState) -> str:
 
 
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9-]*)?$")
+
+
+def _pr_title(state: TaskState) -> str:
+    return state.get("pr_title") or state["request"].strip().splitlines()[0][:70]
+
+
+def _pr_body(state: TaskState, results: list[dict], ci_status: str, ci_summary: str) -> str:
+    return render_pr_body(
+        state.get("pr_body") or state.get("spec", "")[:3000],
+        list(state.get("acceptance_criteria") or []),
+        results,
+        ci_status,
+        ci_summary,
+        state.get("depends_on_prs") or (),
+    )
 
 
 def _thread_id(finding: Finding) -> str:
@@ -271,22 +287,21 @@ class _Nodes:
         return update
 
     def publish(self, state: TaskState) -> TaskState:
-        """Host side, no box: push the branch, keep one draft PR, wait for its checks."""
+        """Host side, no box: push the branch, keep one draft PR, wait for its checks, then
+        write the body from state: what CI left open, and the criteria, none verified yet (qa
+        verifies this head next)."""
         assert self.github is not None
         repo, branch = Path(state["repo"]), state["branch"]
-        title = state.get("pr_title") or state["request"].strip().splitlines()[0][:70]
-        body = (state.get("pr_body") or state.get("spec", "")[:3000]).rstrip()
-        if state.get("depends_on_prs"):
-            urls = "\n".join(f"- {u}" for u in state["depends_on_prs"])
-            body = f"{body}\n\n## Depends on\n\n{urls}"
+        title = _pr_title(state)
         try:
             head = self.github.push(repo, branch)
             pr = self.github.ensure_pr(
-                repo, branch, state.get("base_branch") or "main", title, body
+                repo, branch, state.get("base_branch") or "main", title, _pr_body(state, [], "", "")
             )
-            if state.get("pr_number"):  # a later coder run: title and body may have improved
-                self.github.update_pr(repo, pr.number, title, body)
             checks = self.github.wait_checks(repo, pr.number, self.ci_timeout_s)
+            self.github.update_pr(
+                repo, pr.number, title, _pr_body(state, [], checks.status, checks.summary)
+            )
         except PublishError as e:
             return TaskState(status="failed", ci_status="error", ci_summary=str(e))
         summary = checks.summary
@@ -301,6 +316,7 @@ class _Nodes:
             ci_status=checks.status,
             ci_summary=summary,
             head=head,
+            qa_criteria=[],
         )
 
     def qa(self, state: TaskState) -> TaskState:
@@ -310,8 +326,10 @@ class _Nodes:
         update = self._update(state, "qa", attempt, res, report is not None)
         if report:
             update["qa_passed"], update["qa_report"] = report.passed, report.report
+            update["qa_criteria"] = [c.model_dump() for c in report.criteria]
             if report.follow_ups:
                 update["follow_ups"] = list(report.follow_ups)
+            self._write_body(state, update["qa_criteria"])
         else:
             update["qa_passed"] = False
             update["qa_report"] = (
@@ -321,6 +339,16 @@ class _Nodes:
         if not update["qa_passed"] and state["iteration"] >= state["max_iterations"]:
             update["status"] = "exhausted"
         return update
+
+    def _write_body(self, state: TaskState, results: list[dict]) -> None:
+        """The PR body after a qa verdict: its criteria ticked where qa verified them."""
+        if self.github is None or not state.get("pr_number"):
+            return
+        body = _pr_body(state, results, state.get("ci_status", ""), state.get("ci_summary", ""))
+        try:
+            self.github.update_pr(Path(state["repo"]), state["pr_number"], _pr_title(state), body)
+        except PublishError:
+            pass  # the verdict stands; the body is rewritten at the next publish or verdict
 
     def reviewer(self, state: TaskState) -> TaskState:
         started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")

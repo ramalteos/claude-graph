@@ -372,7 +372,11 @@ Defaults: every role on `opus` at effort `xhigh`. Values are Claude Code `--mode
    `timeout`) plus a per-check summary that QA and the reviewer read. The PR's title and
    body come from the coder's report: a commit-style subject in the repo's commitlint
    convention and a short checklist body (the repo's PR template when it has one); both
-   are updated after every coder run.
+   are updated after every coder run. The host adds the rest of the body from state and
+   rewrites it after every publish and every qa verdict, so it never goes stale: a
+   `## Blocked on` section first (failing or pending checks, criteria qa found unmet, gone
+   when nothing is), and the acceptance criteria as a checklist, ticked where qa's report
+   gives evidence (`criteria: [{"n", "met", "evidence"}]`).
 
 Report contract:
 
