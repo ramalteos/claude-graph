@@ -31,10 +31,14 @@ already keeps. The orchestrator never talks to the container engine itself.
 ## Quick start
 
 ```sh
-make setup                                        # inside this clone, once per machine; must end with "everything is in place"
+git clone --recurse-submodules https://github.com/ramalteos/claude-graph.git
+cd claude-graph
+make setup                                        # once per machine; must end with "everything is in place"
+gh auth login                                     # if not done yet: the host pushes and opens PRs with it
 claude-graph ui --actions &                       # dashboard: http://127.0.0.1:8765/
 cd <repo>
-claude-graph run "<what you want done>"           # or: claude-graph run <repo> "<request>" from anywhere
+claude-graph run "<what you want done>"           # one task; or: claude-graph run <repo> "<request>" from anywhere
+claude-graph do "<a bigger request>"              # a project: planned into tasks across your repos (see Projects)
 ```
 
 `setup` links `claude-graph` and `abox` into `~/.local/bin` (and says so if that folder is
@@ -55,9 +59,11 @@ cd claude-graph
 make setup                                        # venv + pinned install + `claude-graph setup`
 ```
 
-The submodule URL is relative (`../claude-box`), so clone from the host that has both
-repos side by side and make sure you can read both. Without the submodule, `setup` tells
-you to run `git submodule update --init`, or you point `--runner` at any current `abox`.
+The submodule URL is relative (`../claude-box`): cloned from GitHub, the sandbox comes from
+the claude-box under the same account. For a private copy, run `gh auth setup-git` once first,
+so git and its submodule fetch use your `gh` login (otherwise: `Repository not found`). Without
+the submodule, `setup` tells you to run `git submodule update --init`, or you point `--runner`
+at any current `abox`.
 
 A checkout whose submodule URL is a local path (`/…/claude-box`, not a GitHub URL) cannot
 update it with `git submodule update`: git refuses the file transport inside submodule
@@ -113,8 +119,9 @@ Nothing in the setup list repeats. On every later `claude-graph run`:
   installs `@anthropic-ai/claude-code@latest` into a host-persisted pnpm dir, later boxes
   reuse it, and a failed update falls back to the version baked into the image;
 - the host's `gh auth token`, SSH agent socket, git user name and email, and timezone
-  are forwarded into each box automatically. Host `~/.claude` plugins and skills are
-  not (by design; `CLAUDE_BOX_SEED_PLUGINS=1` opts in).
+  are forwarded into each box automatically, and every box starts with the host's enabled
+  Claude Code plugins (`CLAUDE_BOX_SEED_PLUGINS=host`, claude-graph's default; `0` keeps
+  boxes bare). Plugin OAuth tokens stay on the host.
 
 Do not export `ANTHROPIC_API_KEY` in the shell you run claude-graph from: `abox`
 forwards it, and Claude Code then bills the key instead of using the login.
@@ -255,7 +262,8 @@ a PR comment, `@<bot> review`, and asked again until it approves the head: at mo
   is yours: the task's notes name it and no ask is spent on it. Once nothing is open, the
   bot gets one more ask, even past the per-head cap.
 - **Signed replies.** The agents and you post as the same GitHub login. Every agent reply
-  ends with `— <login>-dev <!-- claude-graph:agent -->`, for example `— ramalteos-dev`. A comment from that login
+  ends with `— <login>-<agent> <!-- claude-graph:agent -->`, the agent being `dev` (the
+  coder), `qa`, `reviewer`, `architect` or `pm`, for example `— ramalteos-dev`. A comment from that login
   without the marker counts as yours and reopens the thread. A bot's follow-up to an agent's
   reply does not, for example CodeRabbit's "Understood, I'll leave this for human review".
 - **Usage limits.** A bot that hits its usage limit is not asked again until the reset it
@@ -270,14 +278,6 @@ valid; a change too large for one review becomes a stack of PRs via `gh stack`. 
 on GitHub, or close it; the graph never merges. With `--no-publish` the deliverable is the
 local branch instead:
 
-**Slack.** With `[slack] channel = "pull-request-review"` in `claude-graph.toml`, the
-reviewer posts the approved PR there itself: `<link|title>`, then the body's `## What`
-bullets. It uses whatever Slack tool the box has: boxes start with the host's enabled
-plugins (`CLAUDE_BOX_SEED_PLUGINS=host`, claude-graph's default for the runner), and the
-claude.ai Slack connector arrives with the login like the Atlassian one. Plugin OAuth
-tokens never leave the host, so a Slack plugin must be authorised in the sandbox login;
-the connector needs nothing. A missing tool is noted in the review, never a failure.
-
 ```sh
 cd <repo>
 git log main..refactor/partnership-product-read
@@ -285,6 +285,14 @@ git diff main...refactor/partnership-product-read
 git merge refactor/partnership-product-read          # or cherry-pick, or branch -D to discard
 abox headless . --worktree <task-id> --remove        # drop the worktree; the branch stays
 ```
+
+**Slack.** With `[slack] channel = "pull-request-review"` in `claude-graph.toml`, the
+reviewer posts the approved PR there itself: `<link|title>`, then the body's `## What`
+bullets. It uses whatever Slack tool the box has: boxes start with the host's enabled
+plugins (`CLAUDE_BOX_SEED_PLUGINS=host`, claude-graph's default for the runner), and the
+claude.ai Slack connector arrives with the login like the Atlassian one. Plugin OAuth
+tokens never leave the host, so a Slack plugin must be authorised in the sandbox login;
+the connector needs nothing. A missing tool is noted in the review, never a failure.
 
 Flags for `run`: `--engine container|docker|fake|auto` (default `container`),
 `--runner <path>`, `--timeout <seconds per box>` (default 3600), `--no-publish`,
@@ -334,6 +342,8 @@ Actions (`--actions` only; destructive ones ask you to type the task id):
 | --- | --- |
 | new task | `claude-graph run <repo> "<request>" [--task-id] [--max-iterations]` as a detached process |
 | resume | `claude-graph run <repo> --resume <task-id>` |
+| review again | `claude-graph run <repo> --resume <task-id> --review`: asks the review bots about the PR's head again |
+| answer | saves an answer to a project question; a running driver reads it, else `claude-graph do --resume --project <slug>` starts |
 | cancel | SIGTERM to the orchestrator (it stops its box and closes the record, exit 130) |
 | stop box | `abox stop <box>` (the graph records a failed step and continues) |
 | drop worktree | `abox headless <repo> --worktree <id> --remove` (branch stays) |
@@ -353,8 +363,12 @@ coder = "sonnet"      # override per role
 qa = "low"            # default for every role: xhigh
 [slack]
 channel = "pull-request-review"   # the reviewer announces an approved PR here
+[review]
+bots = ["alteos-dave-ai"]   # asked `@<bot> review` after an approval; [] asks nobody
+asks = 3                    # asks per PR head
 [project]
 start = "gated"       # `do` projects wait for `promote`; default: straight
+follow_ups_per_run = 2   # drafted follow-ups a straight project promotes per run
 ```
 
 Defaults: every role on `opus` at effort `xhigh`. Values are Claude Code `--model` /
@@ -389,9 +403,13 @@ Report contract:
 | --- | --- |
 | pm | `{"spec": "…", "acceptance_criteria": ["…"], "slug": "…"}` |
 | architect | `{"plan": "…"}` |
-| coder | `{"summary": "…", "pr_title": "…", "pr_body": "…"}` |
-| qa | `{"passed": true \| false, "report": "…"}` |
-| reviewer | `{"verdict": "approve" \| "changes" \| "redesign", "notes": "…"}` |
+| coder | `{"summary": "…", "pr_title": "…", "pr_body": "…", "risk": "low\|medium\|high", "follow_ups": ["…"]}` |
+| qa | `{"passed": true \| false, "report": "…", "criteria": [{"n": 1, "met": true, "evidence": "…"}], "follow_ups": ["…"]}` |
+| reviewer | `{"verdict": "approve" \| "changes" \| "redesign", "notes": "…", "risk": "…", "follow_ups": ["…"]}` |
+
+Project roles run without a worktree: `planner` reports `{"project", "objective", "tasks"}`,
+`fold` `{"tasks"}` (the plan with the answers folded in), `followups` `{"decisions"}`. `risk`,
+`follow_ups` and `criteria` are optional.
 
 State lives in `~/Library/Application Support/claude-graph/` (override with
 `CLAUDE_GRAPH_STATE`): `checkpoints.sqlite` (LangGraph checkpoints, one thread per task),
@@ -421,6 +439,8 @@ without the submodule).
 - **Image build fails with `corepack: not found`**: an old sandbox Dockerfile; update the
   submodule (`git submodule update --remote sandbox`) and build again.
 - **`runner not found`**: `git submodule update --init`, or pass `--runner <path to abox>`.
+- **`Repository not found` cloning a private copy**: git asks the macOS Keychain, which may hold
+  another GitHub login. `gh auth switch -u <owner>` and `gh auth setup-git`, then clone again.
 - **A task's first box fails with an auth error**: log in once interactively (Setup, item 2).
 - **Stale box name already running**: `abox ps`, then `abox stop <box>`;
   a crashed orchestrator can leave a box behind, and `--resume` reuses the next attempt
