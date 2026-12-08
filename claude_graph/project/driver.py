@@ -35,6 +35,7 @@ from claude_graph.project.record import (
     ProjectRecord,
     TaskRecord,
     has_answers,
+    list_records,
     load_record,
     pid_path,
     project_lock,
@@ -365,8 +366,7 @@ class Driver:
         record = self._load(slug)
         moved = {}
         for t in record.tasks:
-            closed = t.status == "blocked" and t.blocked_reason == PR_CLOSED
-            if t.pr_number and (t.status == "in-review" or closed):
+            if _pr_can_move(t):
                 state = self.github.pr_state(self.repos_root / t.target_repo, t.pr_number)
                 status, reason = _after_pr(state)
                 if status != t.status:
@@ -588,6 +588,27 @@ class Driver:
             task.blocked_reason = f"used its {cap} coder runs; resume with --max-iterations > {cap}"
 
         update_project(self.state, slug, change)
+
+
+def _pr_can_move(task: TaskRecord) -> bool:
+    """A task its PR's state can still move: in review, or blocked on its PR closing."""
+    closed = task.status == "blocked" and task.blocked_reason == PR_CLOSED
+    return bool(task.pr_number) and (task.status == "in-review" or closed)
+
+
+def merge_sweep(state: Path, check: Callable[[str], None]) -> list[str]:
+    """Run `check` (a driver's check_merged) for each project with a PR that can still move a
+    task, and return their slugs. One GitHub cannot answer now waits for the next sweep."""
+    swept = []
+    for record in list_records(state):
+        if not any(_pr_can_move(t) for t in record.tasks):
+            continue
+        try:
+            check(record.slug)
+        except PublishError:
+            continue
+        swept.append(record.slug)
+    return swept
 
 
 def _after_pr(state: str) -> tuple[str, str]:

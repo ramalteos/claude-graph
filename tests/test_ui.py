@@ -13,7 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from claude_graph.ui.server import INDEX, UiContext, serve
+from claude_graph.cli import start_merge_watch
+from claude_graph.ui.server import INDEX, UiContext, serve, watch_merges
 
 FAKE_BOX = Path(__file__).parent / "fake_claude_box.sh"
 QA_LOG = (
@@ -227,6 +228,27 @@ def post(base, action, arg, token):
 
 
 # --- reads ---------------------------------------------------------------------------
+
+
+def test_a_hidden_tab_does_not_poll():
+    page = INDEX.read_text()
+    assert "if (document.hidden) return;" in page
+    assert 'document.addEventListener("visibilitychange"' in page
+
+
+def test_the_merge_watch_sweeps_at_once_and_stops_when_told():
+    stop, seen = threading.Event(), []
+
+    def sweep():
+        seen.append(1)
+        stop.set()
+
+    watch_merges(sweep, stop, every=60)
+    assert seen == [1]
+
+
+def test_a_read_only_dashboard_watches_no_merges(tmp_path):
+    assert start_merge_watch(tmp_path, actions=False) is None
 
 
 def test_index_without_actions_has_no_token(ui):

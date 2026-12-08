@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ from claude_graph.boxes import ClaudeBoxRunner, supports_base
 from claude_graph.config import DEFAULT_ENGINE, find_claude_box, load_settings, state_dir
 from claude_graph.github import GhGitHub, PublishError
 from claude_graph.graph import build_graph
-from claude_graph.project.driver import Driver, DriverBusy
+from claude_graph.project.driver import Driver, DriverBusy, merge_sweep
 from claude_graph.project.driver import summary as project_summary
 from claude_graph.project.panel import (
     AnswerError,
@@ -51,7 +52,7 @@ from claude_graph.state import (
     initial_state,
 )
 from claude_graph.ui.data import Store
-from claude_graph.ui.server import UiContext, serve
+from claude_graph.ui.server import UiContext, serve, watch_merges
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -505,12 +506,40 @@ def cmd_promote(args: argparse.Namespace) -> int:
     return 0
 
 
+def _merge_reader(root: Path) -> Driver:
+    """A driver that only reads the record and the PR states: no runner, no checkpoints."""
+    return Driver(
+        state=root,
+        planner_runner=None,  # type: ignore[arg-type]
+        task_runner=None,  # type: ignore[arg-type]
+        github=GhGitHub(),
+        checkpointer=None,
+        settings_for=load_settings,
+        repos_root=repos_root(),
+    )
+
+
+def start_merge_watch(root: Path, actions: bool) -> threading.Event | None:
+    """With actions on, the dashboard records merged PRs every few minutes. The driver checks
+    only when a run starts, so a merged task sat in review until the next one."""
+    if not actions:
+        return None
+    reader, stop = _merge_reader(root), threading.Event()
+    threading.Thread(
+        target=watch_merges,
+        args=(lambda: merge_sweep(root, reader.check_merged), stop),
+        daemon=True,
+    ).start()
+    return stop
+
+
 def cmd_ui(args: argparse.Namespace) -> int:
     claude_box = args.runner or find_claude_box()
     ctx = UiContext(
         state_dir=state_dir(), claude_box=claude_box, engine=args.engine, actions=args.actions
     )
     server = serve(ctx, port=args.port)
+    stop = start_merge_watch(state_dir(), args.actions)
     print(f"claude-graph ui: http://127.0.0.1:{server.server_port}/  (Ctrl-C to stop)")
     if args.actions:
         print(
@@ -522,6 +551,8 @@ def cmd_ui(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        if stop:
+            stop.set()
         server.server_close()
     return 0
 
@@ -541,18 +572,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(summary(json.loads(path.read_text(encoding="utf-8"))))
         return 0
     if PROJECT_SLUG.match(args.task_id) and load_record(root, args.task_id):
-        # check_merged reads only the record and the PR states: no runner, no checkpoints
-        reader = Driver(
-            state=root,
-            planner_runner=None,  # type: ignore[arg-type]
-            task_runner=None,  # type: ignore[arg-type]
-            github=GhGitHub(),
-            checkpointer=None,
-            settings_for=load_settings,
-            repos_root=repos_root(),
-        )
         try:
-            reader.check_merged(args.task_id)
+            _merge_reader(root).check_merged(args.task_id)
         except PublishError:
             pass
         record = load_record(root, args.task_id)

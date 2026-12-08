@@ -214,6 +214,7 @@ function btn(action, arg, label, cls) { return ACTIONS_ON ? `<button data-act="$
 function openBtn(kind, task, name, label) { return `<button data-open="${esc(kind)}" data-task="${esc(task)}" data-name="${esc(name || "")}">${esc(label)}</button>`; }
 
 async function poll() {
+  if (document.hidden) return; // a tab nobody looks at has nothing to refresh
   let s;
   try { s = await (await fetch("/api/state", { cache: "no-store" })).json(); }
   catch (e) { $("refreshed").textContent = "offline"; return; }
@@ -477,6 +478,7 @@ for (const d of document.querySelectorAll("details.sec[id]")) {
   d.addEventListener("toggle", () => store.set(key, d.open ? "1" : "0"));
 }
 poll(); setInterval(poll, 3000); setInterval(tailLog, 2000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 </script>
 </body>
 </html>

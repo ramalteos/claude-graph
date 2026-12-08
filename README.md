@@ -277,7 +277,10 @@ act, with a token minted per start (same model as the sandbox project's own dash
 Localhost only: any other `Host` header is refused, and a POST without the page's token
 is refused.
 
-Data, polled every 3 s from one `/api/state` call:
+Data, polled every 3 s from one `/api/state` call while the tab is visible (a hidden tab
+does not poll). The page itself never calls GitHub. With `--actions`, the server checks every
+5 minutes whether a task in review has had its PR merged (done) or closed (blocked), the same
+check `do` and `status` run, so a merged task leaves review without waiting for a run:
 
 - **header** — engine, login state (`ok`, `expired`, `refresh-expired`, `missing`,
   `unreadable`, `no-expiry`, `api-key`), boxes in flight, spend total and today;

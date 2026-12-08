@@ -12,6 +12,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from claude_graph import okf
 from claude_graph.config import Settings
+from claude_graph.github import PublishError
 from claude_graph.project.driver import (
     EXIT_ANSWERS,
     EXIT_BLOCKED,
@@ -21,6 +22,7 @@ from claude_graph.project.driver import (
     DriverBusy,
     blocked_reason,
     graph_id,
+    merge_sweep,
 )
 from claude_graph.project.panel import answer_question, promote_task, task_doc_path
 from claude_graph.project.planner import PlanError
@@ -886,3 +888,25 @@ def test_a_cancelled_tasks_questions_never_hold_the_run(world, monkeypatch, caps
     assert world.load(rec.slug).task("t2").status == "in-review"
     out = capsys.readouterr().out
     assert "t1 cancelled" in out and "Q2: which region?" not in out
+
+
+def test_the_merge_sweep_checks_only_projects_a_merge_can_move(world):
+    d, rec, _, gh = world.make(task("t1"), task_scripts=happy("one"))
+    d.run(rec.slug)
+    gh.states = {7: "MERGED"}
+    asked = gh.calls.count("pr_state")
+    assert merge_sweep(world.state, d.check_merged) == [rec.slug]
+    assert world.load(rec.slug).task("t1").status == "done"
+    assert merge_sweep(world.state, d.check_merged) == []  # done: no PR left to watch
+    assert gh.calls.count("pr_state") == asked + 1
+
+
+def test_a_failed_check_does_not_stop_the_merge_sweep(world):
+    d, rec, _, _ = world.make(task("t1"), task_scripts=happy("one"))
+    d.run(rec.slug)
+
+    def limited(slug):
+        raise PublishError("GraphQL: API rate limit already exceeded")
+
+    assert merge_sweep(world.state, limited) == []
+    assert world.load(rec.slug).task("t1").status == "in-review"

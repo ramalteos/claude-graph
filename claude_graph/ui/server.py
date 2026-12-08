@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import sys
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,6 +25,8 @@ MAX_BODY = 64 * 1024  # an action request is a few hundred bytes
 DRAIN_MAX = 1 << 20  # drained before a 413 so the client sees the status, not a reset
 DRAIN_MAX = 1 << 20  # read this much of an oversized body before answering 413, so the client
 # sees the status instead of a reset; beyond that the connection is simply closed
+# How often the dashboard, with actions on, records PRs merged since the last driver run.
+MERGE_SWEEP_S = 300
 LOG_CHUNK = 1 << 20  # per /api/log answer; the page keeps asking from the returned offset
 
 
@@ -175,6 +180,20 @@ def _one(q: dict[str, list[str]], key: str) -> str:
 
 def _host_ok(host: str, port: int) -> bool:
     return host.strip().lower() in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}")
+
+
+def watch_merges(
+    sweep: Callable[[], object], stop: threading.Event, every: float = MERGE_SWEEP_S
+) -> None:
+    """Sweep at once, then every `every` seconds, until `stop` is set. A sweep that fails is
+    reported and tried again next time: the watch outlives one bad answer."""
+    while True:
+        try:
+            sweep()
+        except Exception as e:  # noqa: BLE001 — a background thread has nobody else to tell
+            print(f"claude-graph ui: merge check failed: {e}", file=sys.stderr)
+        if stop.wait(every):
+            return
 
 
 def serve(ctx: UiContext, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
