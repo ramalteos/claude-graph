@@ -18,6 +18,7 @@ class FakeGitHub:
     titles: list[str] = field(default_factory=list)
     bodies: list[str] = field(default_factory=list)
     pushed: list[str] = field(default_factory=list)
+    pushed_heads: list[str] = field(default_factory=list)  # what each push answers; last repeats
     renamed: list[tuple[str, str]] = field(default_factory=list)
     rename_ok: bool = True
     labels: list[tuple[int, str]] = field(default_factory=list)
@@ -34,11 +35,16 @@ class FakeGitHub:
     states: dict[int, str] = field(default_factory=dict)  # missing means OPEN
     bases: list[str] = field(default_factory=list)
 
-    def push(self, repo: Path, branch: str) -> None:
+    def push(self, repo: Path, branch: str) -> str:
         self.calls.append("push")
         self.pushed.append(branch)
         if self.fail_push:
             raise PublishError("push rejected: no remote")
+        return (
+            self.pushed_heads.pop(0)
+            if len(self.pushed_heads) > 1
+            else (self.pushed_heads or ["h1"])[0]
+        )
 
     def fetch(self, repo: Path) -> None:
         self.calls.append("fetch")

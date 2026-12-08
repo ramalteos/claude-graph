@@ -13,6 +13,10 @@ from pathlib import Path
 LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
 # alteos-dave-ai puts some findings only in the review body: "1 bug; 2 misaligned; 0 smells".
 _DAVE_COUNTS = re.compile(r"(\d+) bugs?; (\d+) misaligned")
+# alteos-dave-ai approves nothing while a thread is unresolved, and says so in its review.
+_REFUSAL = re.compile(
+    r"Not approved: \d+ review threads? (?:is |are )?still unresolved", re.IGNORECASE
+)
 _LIMIT = re.compile(r"could not finish the review because[^\n]*usage limit", re.IGNORECASE)
 _RESET = re.compile(
     r"(\d{1,2})(?::(\d{2}))?\s*([ap])\.?\s*m\.?\s*UTC|(\d{1,2}):(\d{2})\s*UTC", re.IGNORECASE
@@ -69,6 +73,11 @@ class ReviewScan:
     reviews: tuple[Review, ...]  # reviews of the current head only
     limits: tuple[LimitReply, ...]
     findings: tuple[Finding, ...]
+    # bots whose latest review of the head refuses to approve while a thread is unresolved
+    refusals: tuple[Review, ...] = ()
+    # open threads with nothing to answer (an agent's reply is the last word, or outdated)
+    open_threads: tuple[Finding, ...] = ()
+    unresolved: int = 0  # every unresolved thread, open_threads and findings alike
 
     def latest(self, bot: str, since: str = "") -> Review | None:
         """The bot's latest review of the current head submitted at or after `since`."""
@@ -164,18 +173,42 @@ def parse_scan(data: dict, me: str, bots: tuple[str, ...]) -> ReviewScan:
         for c in (pr.get("comments") or {}).get("nodes") or []
         if _login(c) in bots and _LIMIT.search(c.get("body") or "")
     )
+    refusals = []
+    for bot in bots:
+        mine = sorted(
+            (r for r in on_head if _login(r) == bot), key=lambda r: r.get("submittedAt") or ""
+        )
+        if mine and _REFUSAL.search(mine[-1].get("body") or ""):
+            refusals.append(
+                Review(bot, mine[-1].get("submittedAt") or "", mine[-1].get("state") or "", "bot")
+            )
     findings: list[Finding] = []
+    open_threads: list[Finding] = []
+    unresolved = 0
     for t in (pr.get("reviewThreads") or {}).get("nodes") or []:
-        if t.get("isResolved") or t.get("isOutdated"):
+        if t.get("isResolved"):
             continue
+        unresolved += 1
         first = ((t.get("first") or {}).get("nodes") or [{}])[0]
         chain = (t.get("recent") or {}).get("nodes") or [first]
         voices = [voice(c) for c in chain]
         agent = max((i for i, v in enumerate(voices) if v == "agent"), default=-1)
         person = max((i for i, v in enumerate(voices) if v in ("human", "owner")), default=-1)
-        if agent >= 0 and person < agent:
-            continue  # answered; a bot's follow-up (an acknowledgement) does not reopen it
         where = f"{t.get('path') or '?'}:{t.get('line') or '?'}"
+        if t.get("isOutdated") or (agent >= 0 and person < agent):
+            # answered (a bot's follow-up does not reopen it), or outdated: nothing to fix, but
+            # still open, and a bot that approves nothing while a thread is open counts it
+            last = chain[agent] if agent >= 0 else first
+            open_threads.append(
+                Finding(
+                    "open thread " + (t.get("id") or "?"),
+                    last.get("url") or first.get("url") or "",
+                    where,
+                    _login(first),
+                    f"Answered, but still open. The last reply: {_clean(last.get('body'))}",
+                )
+            )
+            continue
         latest = chain[person] if person > 0 else None
         if latest is None:
             found = Finding(
@@ -266,6 +299,9 @@ def parse_scan(data: dict, me: str, bots: tuple[str, ...]) -> ReviewScan:
         reviews=reviews,
         limits=limits,
         findings=tuple(findings),
+        refusals=tuple(refusals),
+        open_threads=tuple(open_threads),
+        unresolved=unresolved,
     )
 
 
@@ -284,6 +320,10 @@ REPLY_RULES = (
     "- A finding in a review body (no thread): answer it in one PR comment that starts with "
     "`Re <the review's link>:`, then point by point. A reply that does not name the review "
     "leaves it unanswered.\n"
+    "- An open thread (`open thread <id>` in the list) already has a reply, but the review bot "
+    "approves nothing while a thread is open. If the reply settled it, resolve the thread. If "
+    "it waits on the owner's decision, leave it open and do not reply again. Change code only "
+    "if the reply promised a change that is not in yet.\n"
     "- Keep every reply to one or two sentences: what changed, or the reason with a "
     "`path:line`.\n"
     "- A request to drop commit trailers (`Co-Authored-By`): change nothing, reply that it is "

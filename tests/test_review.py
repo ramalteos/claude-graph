@@ -1,6 +1,6 @@
 import pytest
 
-from claude_graph.review import SIGN, Limits, findings_message, parse_scan, reset_of
+from claude_graph.review import REPLY_RULES, SIGN, Limits, findings_message, parse_scan, reset_of
 
 BOTS = ("alteos-dave-ai",)
 
@@ -386,3 +386,34 @@ def test_the_reply_rules_keep_replies_short_and_commit_trailers():
 
     assert "one or two sentences" in REPLY_RULES
     assert "Co-Authored-By" in REPLY_RULES and "Never rewrite pushed commits" in REPLY_RULES
+
+
+REFUSAL = (
+    "Reviewed at h1: 0 bugs; 0 misaligned; 0 smells.\n\n"
+    "Not approved: 1 review threads are still unresolved."
+)
+
+
+def test_answered_threads_left_open_are_listed_when_a_bot_refuses_over_them():
+    scan = parse_scan(
+        gql(
+            threads=[thread("op1", replies=("me+=Left as is",)), thread("op2", resolved=True)],
+            reviews=[review("alteos-dave-ai", "COMMENTED", body=REFUSAL, kind="Bot")],
+        ),
+        "me",
+        BOTS,
+    )
+    assert [r.author for r in scan.refusals] == ["alteos-dave-ai"]
+    assert [f.kind for f in scan.open_threads] == ["open thread op1"]
+    assert "Left as is" in scan.open_threads[0].text and scan.open_threads[0].url == "u-op1-r1"
+    assert scan.findings == () and scan.unresolved == 1
+
+
+def test_a_review_that_does_not_refuse_over_threads_is_no_refusal():
+    body = "Reviewed at h1: 0 bugs; 0 misaligned; 1 smell."
+    scan = parse_scan(gql(reviews=[review("alteos-dave-ai", "COMMENTED", body=body)]), "me", BOTS)
+    assert scan.refusals == ()
+
+
+def test_the_coder_is_told_what_to_do_with_an_open_thread():
+    assert "open thread" in REPLY_RULES and "leave it open" in REPLY_RULES

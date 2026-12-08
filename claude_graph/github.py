@@ -48,7 +48,7 @@ class BotReview:
 
 
 class GitHub(Protocol):
-    def push(self, repo: Path, branch: str) -> None: ...
+    def push(self, repo: Path, branch: str) -> str: ...  # the commit pushed
 
     def fetch(self, repo: Path) -> None: ...
 
@@ -85,8 +85,9 @@ class GhGitHub:
 
     gh: str = "gh"
 
-    def push(self, repo: Path, branch: str) -> None:
+    def push(self, repo: Path, branch: str) -> str:
         _run(["git", "-C", str(repo), "push", "-u", "origin", branch], timeout=300)
+        return _run(["git", "-C", str(repo), "rev-parse", branch], timeout=30).strip()
 
     def fetch(self, repo: Path) -> None:
         _run(["git", "-C", str(repo), "fetch", "origin"], timeout=300)

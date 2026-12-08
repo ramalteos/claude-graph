@@ -49,6 +49,9 @@ class TaskState(TypedDict, total=False):
     bot_review: str  # what the review bots said after the last approval
     reviewed_at: str  # when the approving reviewer started; CodeRabbit is read from here on
     review_asks: list[dict]  # {"bot", "head", "at"}: every `@<bot> review` the host posted
+    head: str  # the commit the last publish pushed
+    threads_handed: list[str]  # open threads already given to the coder; left open, they are yours
+    threads_head: str  # set while the coder only resolves open threads: the head it started from
     base_ref: str  # what the runner cuts the worktree from; unset: the default branch
     fixed_criteria: list[str]  # criteria the project plan fixed; pm keeps them
     depends_on_prs: list[str]  # PRs in other repos this task builds against

@@ -661,7 +661,9 @@ TWO_ROUNDS = {
 }
 
 
-def _scan(head="h1", reviews=(), limits=(), findings=()):
+def _scan(
+    head="h1", reviews=(), limits=(), findings=(), refusals=(), open_threads=(), unresolved=0
+):
     from claude_graph.review import ReviewScan
 
     return ReviewScan(
@@ -671,6 +673,9 @@ def _scan(head="h1", reviews=(), limits=(), findings=()):
         reviews=tuple(reviews),
         limits=tuple(limits),
         findings=tuple(findings),
+        refusals=tuple(refusals),
+        open_threads=tuple(open_threads),
+        unresolved=unresolved,
     )
 
 
@@ -814,3 +819,66 @@ def test_publish_appends_depends_on():
 def test_initial_state_without_project_fields_is_unchanged():
     s = initial_state(task_id="t1", request="R", repo="/r")
     assert not {"base_ref", "fixed_criteria", "depends_on_prs", "project", "panel_task"} & s.keys()
+
+
+# --- threads left open block alteos-dave-ai ----------------------------------------------
+
+
+def _open_thread():
+    from claude_graph.review import Finding
+
+    return Finding("open thread PRRT_7", "u7", "src/a.ts:5", "coderabbitai", "Left as is")
+
+
+def test_an_open_thread_goes_to_the_coder_once_and_then_waits_on_you():
+    from fake_github import FakeGitHub
+
+    refused = _dave("COMMENTED")
+    gh = FakeGitHub(
+        scans=[
+            _scan(
+                reviews=[refused], refusals=[refused], open_threads=[_open_thread()], unresolved=1
+            )
+        ]
+    )
+    final, runner = run(TWO_ROUNDS, settings=WITH_DAVE, github=gh, publish=True)
+    assert runner.roles().count("coder") == 2, "handed over once"
+    assert runner.roles().count("qa") == 1 and runner.roles().count("reviewer") == 1, (
+        "resolving a thread changes no code: no second qa or review"
+    )
+    assert "open thread PRRT_7" in prompt_for(runner, "coder", 1)
+    assert final["status"] == "done" and final["review_verdict"] == "approve"
+    assert gh.asked == [], "no ask is spent while a thread is open"
+    assert "wait on you" in final["bot_review"] and "u7" in final["bot_review"]
+
+
+def test_a_coder_that_changes_code_for_an_open_thread_is_reviewed_again():
+    from fake_github import FakeGitHub
+
+    refused = _dave("COMMENTED")
+    gh = FakeGitHub(
+        scans=[
+            _scan(
+                reviews=[refused], refusals=[refused], open_threads=[_open_thread()], unresolved=1
+            )
+        ],
+        pushed_heads=["h1", "h2"],
+    )
+    _, runner = run(TWO_ROUNDS, settings=WITH_DAVE, github=gh, publish=True)
+    assert runner.roles().count("qa") == 2
+
+
+def test_a_refusal_over_threads_since_resolved_gets_one_ask_past_the_cap():
+    from fake_github import FakeGitHub
+
+    refused = _dave("COMMENTED")
+    gh = FakeGitHub(
+        scans=[_scan()],
+        on_ask=[
+            _scan(reviews=[refused], refusals=[refused]),
+            _scan(reviews=[_dave("APPROVED", at="2099-01-02T00:00:00Z")]),
+        ],
+    )
+    once = Settings(review_bots=DAVE, review_asks=1)
+    final, _ = run(ONE_ROUND, settings=once, github=gh, publish=True)
+    assert len(gh.asked) == 2 and "alteos-dave-ai approved PR #7" in final["bot_review"]

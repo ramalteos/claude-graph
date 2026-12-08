@@ -236,6 +236,13 @@ a PR comment, `@<bot> review`, and asked again until it approves the head: at mo
   a valid point, replies `Fixed in <sha>: …` and resolves the thread. A point it declines
   gets the evidence in a reply, and the coder resolves that thread too. Only a question for
   the repository owner stays open, and nothing waits on it.
+- **Threads left open.** alteos-dave-ai approves nothing while a thread is unresolved. When
+  its latest review of the head says so, each open thread an agent already answered (or
+  that is outdated) goes to the coder once, as `open thread <id>`: it resolves what its
+  reply settled and leaves what waits on you. A round that changes no code goes from publish
+  straight back to the bots, with qa and the review standing. A thread still open after that
+  is yours: the task's notes name it and no ask is spent on it. Once nothing is open, the
+  bot gets one more ask, even past the per-head cap.
 - **Signed replies.** The agents and you post as the same GitHub login. Every agent reply
   ends with `— <login>-dev <!-- claude-graph:agent -->`, for example `— ramalteos-dev`. A comment from that login
   without the marker counts as yours and reopens the thread. A bot's follow-up to an agent's

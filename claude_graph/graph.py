@@ -22,7 +22,7 @@ from claude_graph.reports import (
     ReviewReport,
     parse_report,
 )
-from claude_graph.review import REPLY_RULES, Limits, ReviewScan, findings_message, now_iso
+from claude_graph.review import REPLY_RULES, Finding, Limits, ReviewScan, findings_message, now_iso
 from claude_graph.roles import system_prompt, user_prompt
 from claude_graph.state import StepRecord, TaskState
 
@@ -60,7 +60,7 @@ def build_graph(
         g.add_conditional_edges(
             "coder", after_coder_with_publish, {"publish": "publish", "qa": "qa", END: END}
         )
-        g.add_conditional_edges("publish", after_publish, {"qa": "qa", END: END})
+        g.add_conditional_edges("publish", after_publish, {"qa": "qa", "bots": "bots", END: END})
     else:
         g.add_conditional_edges("coder", after_coder, {"qa": "qa", END: END})
     g.add_conditional_edges("qa", after_qa, {"reviewer": "reviewer", "coder": "coder", END: END})
@@ -101,7 +101,12 @@ def after_coder_with_publish(state: TaskState) -> str:
 
 
 def after_publish(state: TaskState) -> str:
-    return END if state["status"] == "failed" else "qa"
+    if state["status"] == "failed":
+        return END
+    # A round that only resolved open threads changed no code: qa and the review stand.
+    if state.get("threads_head") and state.get("head") == state["threads_head"]:
+        return "bots"
+    return "qa"
 
 
 def after_qa(state: TaskState) -> str:
@@ -130,6 +135,10 @@ def after_bots(state: TaskState) -> str:
 
 
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9-]*)?$")
+
+
+def _thread_id(finding: Finding) -> str:
+    return finding.kind.removeprefix("open thread ")
 
 
 def _branch_for(slug: str) -> str | None:
@@ -269,7 +278,7 @@ class _Nodes:
             urls = "\n".join(f"- {u}" for u in state["depends_on_prs"])
             body = f"{body}\n\n## Depends on\n\n{urls}"
         try:
-            self.github.push(repo, branch)
+            head = self.github.push(repo, branch)
             pr = self.github.ensure_pr(
                 repo, branch, state.get("base_branch") or "main", title, body
             )
@@ -285,7 +294,11 @@ class _Nodes:
             except PublishError as e:  # a label is not worth failing the task
                 summary = f"{summary}\nrisk label: {e}".strip()
         return TaskState(
-            pr_url=pr.url, pr_number=pr.number, ci_status=checks.status, ci_summary=summary
+            pr_url=pr.url,
+            pr_number=pr.number,
+            ci_status=checks.status,
+            ci_summary=summary,
+            head=head,
         )
 
     def qa(self, state: TaskState) -> TaskState:
@@ -340,15 +353,17 @@ class _Nodes:
         limit is not asked before the reset it named: a human approval lets the PR through."""
         assert self.github is not None
         repo, number = Path(state["repo"]), state["pr_number"]
-        update = TaskState(status="done", force_review=False)
+        update = TaskState(status="done", force_review=False, threads_head="")
         try:
             self.github.mark_ready(repo, number)
         except PublishError:
             pass  # the verdict stands; the PR just stays a draft
         notes: list[str] = []
         force = bool(state.get("force_review"))
-        # CodeRabbit reviews every push on its own; asking again (--review) waits for no one.
-        if not force:
+        handed = list(state.get("threads_handed") or [])
+        # CodeRabbit reviews every push on its own; asking again (--review) waits for no one, and
+        # neither does a round that only resolved threads: nothing new was pushed.
+        if not force and not state.get("threads_head"):
             try:
                 if self.github.bot_present(repo, number):
                     since = state.get("reviewed_at") or now_iso()
@@ -389,6 +404,29 @@ class _Nodes:
                         "then; a human approval of the PR lets it through"
                         for b, reset in limited
                     ]
+                    break
+                # A bot that approves nothing while a thread is open: each open thread goes to
+                # the coder once, to resolve what its reply settled; what it leaves is yours.
+                if scan.refusals and scan.open_threads and not force:
+                    fresh = [f for f in scan.open_threads if _thread_id(f) not in handed]
+                    if fresh:
+                        update["threads_handed"] = handed + [_thread_id(f) for f in fresh]
+                        update["threads_head"] = scan.head
+                        return self._send_back(
+                            state,
+                            update,
+                            findings_message(tuple(fresh), number),
+                            f"{len(fresh)} answered thread(s) still open on PR #{number}",
+                            asks,
+                            keep_verdict=True,
+                        )
+                    refusers = ", ".join(r.author for r in scan.refusals)
+                    urls = " ".join(f.url for f in scan.open_threads)
+                    notes.append(
+                        f"{refusers} approves nothing while these threads are open, and they "
+                        f"wait on you: {urls}. Resolve them (or answer them) on GitHub, then "
+                        f"`claude-graph run --resume {state['task_id']} --review`"
+                    )
                     break
                 ask_now, waiting = self._who_to_ask(scan, asks, force)
                 if not ask_now and not waiting:
@@ -444,6 +482,12 @@ class _Nodes:
                 x.bot == b and x.created >= last for x in scan.limits
             ):
                 ask_now.append(b)  # an ask that met a (now passed) usage limit does not count
+            elif (
+                len(mine) <= self.settings.review_asks
+                and scan.unresolved == 0
+                and any(r.author == b and r.submitted >= last for r in scan.refusals)
+            ):
+                ask_now.append(b)  # it refused over threads since resolved: one ask past the cap
         return ask_now, waiting
 
     def _wait_answers(
@@ -472,9 +516,11 @@ class _Nodes:
         message: str,
         summary: str,
         asks: list[dict] | None = None,
+        keep_verdict: bool = False,
     ) -> TaskState:
         update["status"] = "running"
-        update["review_verdict"] = "changes"
+        if not keep_verdict:  # resolving a thread is not a change the review asked for
+            update["review_verdict"] = "changes"
         update["review_notes"] = f"{state.get('review_notes', '')}\n\n{message}".strip()
         update["bot_review"] = summary
         if asks is not None:
