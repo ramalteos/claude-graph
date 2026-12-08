@@ -226,8 +226,13 @@ comments" or no CodeRabbit on the PR goes on to the review bots.
 a PR comment, `@<bot> review`, and asked again until it approves the head: at most
 `[review] asks` times per head (default 3).
 
-- **Findings go back to the coder.** These are unanswered threads, a `CHANGES_REQUESTED`
-  review, or an alteos-dave-ai review body with bugs or misaligned points. The coder fixes
+- **Findings go back to the coder.** These are unanswered threads; a person's review, on any
+  commit, that requests changes or lists points (a plain approval does not, and their later
+  approval or change request settles their earlier reviews); a bot's `CHANGES_REQUESTED`
+  review of the head; or an alteos-dave-ai review of the head with bugs or misaligned
+  points. A review's points count as answered only by a later PR comment from the login:
+  yours answers any review before it; an agent's (other than qa's) only when it names the
+  review's link (the coder starts it with `Re <the review's link>:`). A qa verdict or a command to a bot is no answer. The coder fixes
   a valid point, replies `Fixed in <sha>: …` and resolves the thread. A point it declines
   gets the evidence in a reply, and the coder resolves that thread too. Only a question for
   the repository owner stays open, and nothing waits on it.
