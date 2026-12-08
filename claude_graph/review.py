@@ -19,6 +19,9 @@ _RESET = re.compile(
 )
 _ISO = "%Y-%m-%dT%H:%M:%SZ"
 _ASK = re.compile(r"^\s*@[A-Za-z0-9-]+ review\s*$")
+# A list item in a review body: a person's points, even inside an approval.
+_POINT = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\S", re.M)
+_VERDICTS = ("APPROVED", "CHANGES_REQUESTED")
 # The agents and the person who owns the account post as the same login. Every reply an agent
 # posts carries this; one from our login without it is the owner's own.
 SIGN = "<!-- claude-graph:agent -->"
@@ -197,19 +200,56 @@ def parse_scan(data: dict, me: str, bots: tuple[str, ...]) -> ReviewScan:
                 f"{_clean(first.get('body'), 300)})",
             )
         findings.append(found)
-    ours = [
-        c.get("createdAt") or ""
-        for c in (pr.get("comments") or {}).get("nodes") or []
-        if _login(c) == me and not _ASK.match(c.get("body") or "")
-    ]
-    for r in on_head:
-        if _login(r) == me:
+    # A review body is answered by a later PR comment from our login. The owner's own (unsigned)
+    # answers any review before it. An agent answers only the findings it was given, so its
+    # comment answers a review only when it names the review's URL. A command to a bot answers
+    # nothing, and neither does a qa verdict: qa checks the work, it does not take up a
+    # reviewer's points.
+    qa_sign = f"— {me}-qa {SIGN}"
+    names = "|".join(map(re.escape, sorted({*bots, "coderabbitai"})))
+    command = re.compile(rf"^\s*@(?:{names})(?![A-Za-z0-9-])", re.IGNORECASE)
+    ours: list[tuple[str, str | None]] = []  # (createdAt, the body when an agent signed it)
+    for c in (pr.get("comments") or {}).get("nodes") or []:
+        text = c.get("body") or ""
+        if _login(c) != me or qa_sign in text or command.match(text) or _ASK.match(text):
             continue
-        if any(at > (r.get("submittedAt") or "") for at in ours):
-            continue  # answered in a PR comment after the review
-        body = r.get("body") or ""
-        m = _DAVE_COUNTS.search(body)
-        if r.get("state") == "CHANGES_REQUESTED" or (m and int(m.group(1)) + int(m.group(2)) > 0):
+        ours.append((c.get("createdAt") or "", text if SIGN in text else None))
+    every = (pr.get("reviews") or {}).get("nodes") or []
+
+    def answered(r: dict) -> bool:
+        since, url = r.get("submittedAt") or "", r.get("url") or ""
+        named = re.compile(re.escape(url) + r"(?!\d)") if url else None
+        return any(
+            at > since and (text is None or bool(named and named.search(text))) for at, text in ours
+        )
+
+    def superseded(r: dict) -> bool:  # the same person gave a verdict later: their latest word
+        return any(
+            _login(o) == _login(r)
+            and (o.get("submittedAt") or "") > (r.get("submittedAt") or "")
+            and o.get("state") in _VERDICTS
+            for o in every
+        )
+
+    # A person's review counts from any commit when it asks for something: changes requested,
+    # or a list of points (an approval's "Non-blocking:" notes too). A plain approval asks for
+    # nothing. A bot's review counts only on the head, where it re-reviews.
+    for r in every:
+        if _login(r) == me or answered(r):
+            continue
+        body, state = r.get("body") or "", r.get("state") or ""
+        if who(r) == "human":
+            points = _POINT.search(re.sub(r"<!--.*?-->", "", body, flags=re.S))
+            asks = not superseded(r) and (
+                state == "CHANGES_REQUESTED"
+                or (state in ("APPROVED", "COMMENTED") and bool(points))
+            )
+        elif r in on_head:
+            m = _DAVE_COUNTS.search(body)
+            asks = state == "CHANGES_REQUESTED" or bool(m and int(m.group(1)) + int(m.group(2)) > 0)
+        else:
+            asks = False
+        if asks:
             findings.append(
                 Finding(
                     "review body",
@@ -241,7 +281,9 @@ REPLY_RULES = (
     "- Only a decision no one but the repository owner can make (product scope, a policy) "
     "stays open: reply with the question and leave that thread unresolved. Nothing waits on "
     "it; carry on with the rest.\n"
-    "- A finding in a review body (no thread): answer it in one PR comment, point by point.\n"
+    "- A finding in a review body (no thread): answer it in one PR comment that starts with "
+    "`Re <the review's link>:`, then point by point. A reply that does not name the review "
+    "leaves it unanswered.\n"
     "- Keep every reply to one or two sentences: what changed, or the reason with a "
     "`path:line`.\n"
     "- A request to drop commit trailers (`Co-Authored-By`): change nothing, reply that it is "

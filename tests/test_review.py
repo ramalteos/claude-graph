@@ -52,12 +52,14 @@ def thread(tid, first="coderabbitai", replies=(), resolved=False, outdated=False
     }
 
 
-def review(author, state, commit="h1", at="2099-01-01T00:00:00Z", body="", kind="User"):
+def review(
+    author, state, commit="h1", at="2099-01-01T00:00:00Z", body="", kind="User", url="r-url"
+):
     return {
         "author": {"__typename": kind, "login": author},
         "state": state,
         "body": body,
-        "url": "r-url",
+        "url": url,
         "submittedAt": at,
         "commit": {"oid": commit},
     }
@@ -113,7 +115,7 @@ def test_an_unsigned_reply_alone_is_not_an_agents_answer():
 def test_a_review_body_answered_by_a_later_comment_from_our_account_is_not_a_finding():
     body = "Reviewed at h1: 0 bugs; 1 misaligned; 0 smells."
     dave = review("alteos-dave-ai", "COMMENTED", at="2026-01-01T00:00:00Z", body=body)
-    answer = comment("me", "2026-01-02T00:00:00Z", "Re the trailers: kept on purpose. " + SIGN)
+    answer = comment("me", "2026-01-02T00:00:00Z", "Re r-url: kept on purpose. — me-dev " + SIGN)
     assert parse_scan(gql(reviews=[dave], comments=[answer]), "me", BOTS).findings == ()
     ask = comment("me", "2026-01-02T00:00:00Z", "@alteos-dave-ai review")
     assert parse_scan(gql(reviews=[dave], comments=[ask]), "me", BOTS).findings, (
@@ -134,10 +136,118 @@ def test_a_dave_review_body_with_bugs_or_misaligned_points_is_a_finding():
     )
 
 
-def test_changes_requested_on_the_head_is_a_finding_and_an_older_head_is_not():
-    assert parse_scan(gql(reviews=[review("alice", "CHANGES_REQUESTED")]), "me", BOTS).findings
-    old = review("alice", "CHANGES_REQUESTED", commit="h0")
+def test_a_bots_changes_request_counts_on_the_head_only():
+    rabbit = review("coderabbitai", "CHANGES_REQUESTED", kind="Bot")
+    assert parse_scan(gql(reviews=[rabbit]), "me", BOTS).findings
+    old = review("coderabbitai", "CHANGES_REQUESTED", commit="h0", kind="Bot")
     assert parse_scan(gql(reviews=[old]), "me", BOTS).findings == ()
+
+
+IGOR = (
+    "Approving. The move is verbatim.\n\nNon-blocking:\n"
+    "- the version test checks the status but not the message\n"
+    "- the PR body still cites CI on the old head"
+)
+R1, R2 = (
+    "https://github.com/o/r/pull/1#pullrequestreview-1",
+    "https://github.com/o/r/pull/1#pullrequestreview-2",
+)
+
+
+def igor(at="2026-01-01T00:00:00Z", commit="h0", state="APPROVED", body=IGOR, url=R1):
+    return review("icostadev", state, commit=commit, at=at, body=body, url=url)
+
+
+def findings(reviews=(), comments=()):
+    return parse_scan(gql(reviews=reviews, comments=comments), "me", BOTS).findings
+
+
+def test_a_persons_review_that_asks_for_something_is_a_finding_on_any_commit():
+    (f,) = findings([igor()])
+    assert f.kind == "review body" and f.who == "icostadev" and "checks the status" in f.text
+    assert findings([review("alice", "CHANGES_REQUESTED", commit="h0")])
+    assert findings([igor(body="LGTM, approving.")]) == ()
+
+
+def test_a_qa_verdict_does_not_answer_a_review():
+    verdict = comment("me", "2026-01-02T00:00:00Z", "**Verified** on h1. — me-qa " + SIGN)
+    assert findings([igor()], [verdict])
+    dave = review(
+        "alteos-dave-ai",
+        "COMMENTED",
+        at="2026-01-01T00:00:00Z",
+        body="Reviewed at h1: 0 bugs; 1 misaligned; 0 smells.",
+    )
+    assert findings([dave], [verdict])
+
+
+def test_the_owners_own_comment_answers_any_review_before_it():
+    assert findings([igor()], [comment("me", "2026-01-02T00:00:00Z", "Doing these later.")]) == ()
+
+
+def test_an_agents_comment_answers_a_review_only_when_it_names_it():
+    named = comment("me", "2026-01-02T00:00:00Z", f"Re {R1}: fixed in h1. — me-dev {SIGN}")
+    assert findings([igor()], [named]) == ()
+    other = comment("me", "2026-01-02T00:00:00Z", f"Re dave-ai's body: fixed. — me-dev {SIGN}")
+    assert findings([igor()], [other])
+    longer = comment("me", "2026-01-02T00:00:00Z", f"Re {R1}2: fixed. — me-dev {SIGN}")
+    assert findings([igor()], [longer]), "review 12's link does not name review 1"
+
+
+def test_a_reply_from_before_the_review_does_not_answer_it():
+    early = comment("me", "2025-12-31T00:00:00Z", f"Re {R1}: earlier. — me-dev {SIGN}")
+    assert findings([igor()], [early])
+
+
+def test_a_command_to_a_bot_does_not_answer_a_person():
+    for ask in (
+        "@coderabbitai full review",
+        "@alteos-dave-ai review please",
+        "@alteos-dave-ai review",
+    ):
+        assert findings([igor()], [comment("me", "2026-01-02T00:00:00Z", ask)]), ask
+
+
+def test_a_reply_answers_only_the_reviews_before_it():
+    reply = comment("me", "2026-01-02T00:00:00Z", f"Re {R1}: fixed. — me-dev {SIGN}")
+    later = review(
+        "alice", "COMMENTED", at="2026-01-03T00:00:00Z", body="- SECOND-ROUND racy", url=R2
+    )
+    (f,) = findings([igor(), later], [reply])
+    assert "SECOND-ROUND" in f.text
+
+
+def test_empty_dismissed_and_bot_summary_reviews_are_not_findings():
+    assert findings([igor(state="COMMENTED", body="")]) == ()
+    assert findings([igor(state="DISMISSED")]) == ()
+    summary = review(
+        "coderabbitai",
+        "COMMENTED",
+        kind="Bot",
+        body="Actionable comments posted: 1\n- src/a.ts: guard the null",
+    )
+    assert findings([summary]) == ()
+
+
+def test_a_persons_later_verdict_settles_their_earlier_reviews():
+    asked = review("alice", "CHANGES_REQUESTED", commit="h0", at="2026-01-01T00:00:00Z")
+    settled = review("alice", "APPROVED", at="2026-01-02T00:00:00Z", body="LGTM now.", url=R2)
+    assert findings([asked, settled]) == ()
+    again = igor(
+        state="CHANGES_REQUESTED",
+        at="2026-01-02T00:00:00Z",
+        commit="h1",
+        body="RENAME-IT after all",
+        url=R2,
+    )
+    (f,) = findings([igor(), again])
+    assert "RENAME-IT" in f.text
+    inline = igor(state="COMMENTED", at="2026-01-02T00:00:00Z", commit="h1", body="", url=R2)
+    assert findings([igor(), inline]), "an inline-comment review is no verdict"
+
+
+def test_the_coder_is_told_to_name_the_review_it_answers():
+    assert "Re <the review's link>:" in findings_message((), 1)
 
 
 def test_the_latest_review_of_the_head_decides_a_bots_approval():
